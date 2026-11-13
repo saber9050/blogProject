@@ -36,6 +36,15 @@ func (f *deltaFilter) feed(text string) []string {
 	if text == "" {
 		return nil
 	}
+	// 已经定性为「拒答 / 没检索」之后，模型后续吐的一律丢弃。
+	//
+	// ⚠️ 这里曾经只替换缓冲区那一段，之后 `decided=true` 就把后续 delta 原样放出去了，
+	// 结果用户看到「这次没有检索到资料…」后面紧跟几百上千字的正文——
+	// 内容是模型凭上一轮快照扩写的，却顶着「没有资料」的提示，比直接编造更误导。
+	// 既然定了性，就要整段拦死。
+	if f.refused || f.noRetrieval {
+		return nil
+	}
 	if f.decided {
 		return []string{text}
 	}
@@ -52,6 +61,7 @@ func (f *deltaFilter) feed(text string) []string {
 // 必须调用，否则短回答（不足 40 字）会一个字都发不出去——
 // 而「回答很短」恰恰是最常见的情况之一。
 func (f *deltaFilter) flush() []string {
+	// 已定性的两种情况内容已经发过了（固定文案），缓冲区里剩下的就是要丢的模型输出
 	if f.decided || f.buf.Len() == 0 {
 		return nil
 	}
