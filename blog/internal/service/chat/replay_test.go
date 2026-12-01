@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"blog/internal/model/entity"
+
+	"github.com/cloudwego/eino/schema"
 )
 
 // TestHistoryToMessagesSkipsNoRetrieval 零检索的助手消息不能进历史。
@@ -22,8 +24,9 @@ func TestHistoryToMessagesSkipsNoRetrieval(t *testing.T) {
 
 	msgs := historyToMessages(list)
 
-	if len(msgs) != 2 {
-		t.Fatalf("应只剩 2 条（跳过零检索的助手消息），实际 %d 条", len(msgs))
+	// 零检索的助手消息连同它配对的提问一起丢，只剩后面那条孤立的 user
+	if len(msgs) != 1 {
+		t.Fatalf("应只剩 1 条（提问与零检索回答成对丢弃），实际 %d 条", len(msgs))
 	}
 	for _, m := range msgs {
 		if strings.Contains(m.Content, "编的内容") {
@@ -32,19 +35,31 @@ func TestHistoryToMessagesSkipsNoRetrieval(t *testing.T) {
 	}
 }
 
-// TestHistoryToMessagesKeepsRefused 跑题消息要保留。
+// TestHistoryToMessagesDropsRefusedPair 跑题消息**连同提问一起**不进历史。
 //
-// 与零检索相反：拒答文案进历史是有用的，它能让模型知道「这个边界刚被踩过」，
-// 避免用户换个说法再问同一件事时又跑题一次。
-func TestHistoryToMessagesKeepsRefused(t *testing.T) {
+// 这里推翻了早先的判断（原注释写「拒答进历史让模型知道边界被踩过」）。
+// 线上反例：一个会话里连问 6 句，第 1 句被判无关之后，后面 5 句全部不检索、
+// 一律「未作答」——拒答文案在上下文里形成了负面示范，模型一路拒答下下去。
+// 拒答内容本身是固定模板，没有可复用信息，留着只有坏处。
+func TestHistoryToMessagesDropsRefusedPair(t *testing.T) {
 	list := []*entity.ChatMessage{
 		{ID: 1, Role: entity.ChatRoleUser, Content: "今天天气怎么样？"},
 		{ID: 2, Role: entity.ChatRoleAssistant, Content: OffTopicReply, Refused: true},
 		{ID: 3, Role: entity.ChatRoleUser, Content: "那这篇文章讲了什么？"},
 	}
 
-	if got := historyToMessages(list); len(got) != 3 {
-		t.Fatalf("拒答消息应保留，实际只剩 %d 条", len(got))
+	got := historyToMessages(list)
+	// 只剩最后那条还没被回答的提问
+	if len(got) != 1 {
+		t.Fatalf("拒答消息应连同提问一起丢弃，实际 %d 条", len(got))
+	}
+	if got[0].Role != schema.User || got[0].Content != "那这篇文章讲了什么？" {
+		t.Fatalf("应保留未配对的最后一条提问，实际 %+v", got[0])
+	}
+	for _, m := range got {
+		if m.Content == OffTopicReply {
+			t.Fatal("拒答文案不该进历史")
+		}
 	}
 }
 

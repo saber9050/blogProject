@@ -19,8 +19,12 @@ func TestHistorySkipsFailedMessages(t *testing.T) {
 		{Role: entity.ChatRoleAssistant, Content: "完整回答"},
 	}
 	out := historyToMessages(list)
-	if len(out) != 3 {
-		t.Fatalf("失败消息应被跳过，实际留下 %d 条", len(out))
+	// 「问题一 + 失败回答」整对丢弃，只剩「问题二 + 完整回答」
+	if len(out) != 2 {
+		t.Fatalf("失败消息应连提问一起跳过，实际留下 %d 条", len(out))
+	}
+	if out[0].Content != "问题二" {
+		t.Fatalf("留下的应是后一组问答，实际首条 %q", out[0].Content)
 	}
 	for _, m := range out {
 		if m.Content == "半截回答" {
