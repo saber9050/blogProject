@@ -129,6 +129,10 @@ func (s *chatService) SendMessage(ctx context.Context, userID, sessionID uint,
 
 	hist, err := s.loadHistory(sessionID, userMsg.ID)
 	if err != nil {
+		// 占位助手消息已经落库了，这里直接返回会留下一个 content 为空的空气泡：
+		// 用户刷新后看到「未检索资料」加上一片空白，以为是回答丢了。
+		// 回填 error 让它至少在历史里显示成一条失败消息。
+		_ = s.repo.UpdateMessage(asstMsg.ID, map[string]any{"error": "加载对话历史失败"})
 		return nil, err
 	}
 
@@ -163,16 +167,20 @@ func (s *chatService) SendMessage(ctx context.Context, userID, sessionID uint,
 		"refused":           res.refused,
 		"no_retrieval":      res.noRetrieval,
 	}
-	if len(sc.Refs) > 0 {
-		fields["refs"] = jsonbExpr(sc.Refs)
+	refsSnapshot := sc.RefsSnapshot()
+	if len(refsSnapshot) > 0 {
+		fields["refs"] = jsonbExpr(refsSnapshot)
 	}
 	// 过程记录也要落库：只走 SSE 的话，用户刷新页面就再也看不到「它到底查了什么」，
 	// 而事后追问「它为什么这么答」恰恰最需要看这个
-	if len(sc.Steps) > 0 {
-		fields["steps"] = jsonbExpr(sc.Steps)
+	stepsSnapshot := sc.StepsSnapshot()
+	if len(stepsSnapshot) > 0 {
+		fields["steps"] = jsonbExpr(stepsSnapshot)
 	}
 	if res.err != nil {
-		fields["error"] = truncateRunes(res.err.Error(), 240)
+		// 只落分类，不落原始错误串：这个字段会原样返回前台渲染。
+		// 原始错误（可能含 base_url / 上游响应体 / key 片段）只进日志。
+		fields["error"] = sanitizeUpstreamErr(res.err)
 		logger.Warn("助手回答中断", zap.Uint("session_id", sessionID),
 			zap.Int("generated_runes", utf8.RuneCountInString(res.content)), zap.Error(res.err))
 	}

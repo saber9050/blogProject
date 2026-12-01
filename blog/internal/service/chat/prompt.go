@@ -119,10 +119,29 @@ func userPrefix(articleTitle string, refTitles []string) string {
 //   - role 不是 user/assistant 的（脏数据兜底，正常不会有）
 //
 // 被用户中断的消息保留已生成的部分：用户很可能接着那半句继续问。
+// 历史消息的预算。方案 §6.3 定的口径，之前只落地了「取 20 条」，
+// 没做预算与截断——20 条长回答能到 2 万字，8k/16k 上下文的模型直接爆。
+const (
+	// historyMaxRunes 历史总预算。超出时从**最旧**的整条丢弃（不截半句）。
+	historyMaxRunes = 2000
+	// historyMsgMaxRunes 单条超过它就截断，保留头尾。
+	historyMsgMaxRunes = 2000
+	// historyMsgHeadRunes / historyMsgTailRunes 截断后保留的头尾长度。
+	// 长代码块砍中间比全砍更有用：头是结论、尾是收束。
+	historyMsgHeadRunes = 1000
+	historyMsgTailRunes = 800
+)
+
 func historyToMessages(list []*entity.ChatMessage) []*schema.Message {
 	out := make([]*schema.Message, 0, len(list))
 	for _, m := range list {
 		if m.Content == "" {
+			continue
+		}
+		// 失败消息（error 非空）不进历史：内容是半截的，模型会把这段失败输出
+		// 当成自己说过的事实继续推演。用户主动中断（interrupted）不算失败，
+		// 那种消息 error 为空、内容有价值，保留。
+		if m.Error != "" {
 			continue
 		}
 		// 零检索的助手消息不进历史。
@@ -142,7 +161,42 @@ func historyToMessages(list []*entity.ChatMessage) []*schema.Message {
 		default:
 			continue
 		}
-		out = append(out, &schema.Message{Role: role, Content: m.Content})
+		out = append(out, &schema.Message{Role: role, Content: clipHistoryContent(m.Content)})
 	}
-	return out
+	return trimHistoryByBudget(out)
+}
+
+// clipHistoryContent 单条超长时保留头尾。
+func clipHistoryContent(content string) string {
+	r := []rune(content)
+	if len(r) <= historyMsgMaxRunes {
+		return content
+	}
+	head := string(r[:historyMsgHeadRunes])
+	tail := string(r[len(r)-historyMsgTailRunes:])
+	return head + "\n…\n" + tail
+}
+
+// trimHistoryByBudget 按总预算裁掉最旧的历史。
+//
+// 从最新往前累加，一旦超出预算，就把更旧的全部丢掉——**整条丢，不截半句**：
+// 半句话进上下文比没有更容易让模型误读。
+func trimHistoryByBudget(msgs []*schema.Message) []*schema.Message {
+	total := 0
+	from := 0
+	for i := len(msgs) - 1; i >= 0; i-- {
+		total += len([]rune(msgs[i].Content))
+		if total > historyMaxRunes {
+			from = i + 1
+			break
+		}
+	}
+	if from == 0 {
+		return msgs
+	}
+	// 极端情况：最新一条自己就超预算（已截断到 1802，不会发生），兜底留最后一条
+	if from >= len(msgs) {
+		return msgs[len(msgs)-1:]
+	}
+	return msgs[from:]
 }

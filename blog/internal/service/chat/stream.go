@@ -95,9 +95,19 @@ func consumeAgentStream(ctx context.Context, iter *adk.AsyncIterator[*adk.AgentE
 		res.content = buf.String()
 		res.refused = filter.Refused()
 		res.noRetrieval = filter.NoRetrieval()
-		// ctx 被取消 ⇒ 用户点了停止或整体超时。这不是错误，已生成内容照常保留。
-		if ctx.Err() != nil && res.err == nil {
-			res.interrupted = true
+		// ctx 被取消 ⇒ 用户点了停止 / 关页面。
+		// ⚠️ 这种情况 agent 循环通常以 event.Err = context.Canceled 结束，
+		// 旧实现只在 res.err == nil 时才标 interrupted，于是用户主动停止会被记成
+		// 「上游故障」（error 落库 + 接口返回 503），历史里还挂一条红色错误。
+		// 主动取消不是错误：标 interrupted、清掉 err，内容照常保留。
+		if ctx.Err() != nil {
+			if stderrors.Is(ctx.Err(), context.Canceled) {
+				res.interrupted = true
+				res.err = nil
+			} else if res.err == nil {
+				// 整体超时（120s）：保留 err 让上层返回「超时」，但同样是中断而非崩溃
+				res.interrupted = true
+			}
 		}
 	}()
 
@@ -303,15 +313,55 @@ func extractQuery(arguments string) string {
 	return rest[:end]
 }
 
-// collectUsage 累加 token 用量。流式下通常只有最后一个 chunk 带 ResponseMeta，
-// 累加而不是覆盖是为了兼容「每块都带」的实现。
+// collectUsage 记录 token 用量。
+//
+// ⚠️ 用覆盖而不是累加。OpenAI 协议下 usage 只出现在最后一块，覆盖天然正确；
+// 但有些网关（实测硅基流动上的 GLM-Z1）**每块都带一个累计值**，累加会把它
+// 乘上 chunk 数——线上真出现过 prompt_tokens=48714933 这种数字。
+// 「每块带增量」的实现几乎不存在（OpenAI 语义是「本请求的总用量」），所以覆盖更安全。
 func collectUsage(msg *schema.Message, res *consumeResult) {
 	if msg == nil || msg.ResponseMeta == nil || msg.ResponseMeta.Usage == nil {
 		return
 	}
 	u := msg.ResponseMeta.Usage
-	res.promptTokens += u.PromptTokens
-	res.completionTokens += u.CompletionTokens
+	if u.PromptTokens > 0 {
+		res.promptTokens = u.PromptTokens
+	}
+	if u.CompletionTokens > 0 {
+		res.completionTokens = u.CompletionTokens
+	}
+}
+
+// sanitizeUpstreamErr 把上游错误压成一句可落库、可展示的话。
+//
+// 绝不落原始错误串：eino / openai SDK 的错误里常带 base_url、上游响应体，
+// 鉴权失败时部分 provider 还会回显 key 片段。而 chat_messages.error 会原样
+// 返回给前台渲染（entity 注释写的「已脱敏」必须真的成立）。
+// 完整错误只进服务端日志（调用方另外打 zap.Error）。
+func sanitizeUpstreamErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case stderrors.Is(err, context.DeadlineExceeded),
+		strings.Contains(msg, "deadline exceeded"),
+		strings.Contains(msg, "timeout"):
+		return "上游调用超时"
+	case strings.Contains(msg, "401"), strings.Contains(msg, "403"),
+		strings.Contains(msg, "unauthorized"), strings.Contains(msg, "invalid api key"),
+		strings.Contains(msg, "authentication"):
+		return "上游鉴权失败"
+	case strings.Contains(msg, "429"), strings.Contains(msg, "rate limit"),
+		strings.Contains(msg, "quota"), strings.Contains(msg, "too many requests"):
+		return "上游限流"
+	case strings.Contains(msg, "500"), strings.Contains(msg, "502"),
+		strings.Contains(msg, "503"), strings.Contains(msg, "504"),
+		strings.Contains(msg, "bad gateway"), strings.Contains(msg, "service unavailable"):
+		return "上游服务异常"
+	default:
+		return "上游调用失败"
+	}
 }
 
 // LastStep 最后一条检索记录。没有检索时返回零值，调用方不必判空。
