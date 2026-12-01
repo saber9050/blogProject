@@ -68,7 +68,7 @@ func (s *chatService) Context(userID, articleID uint) (*response.ChatContextResp
 		return nil, err
 	}
 
-	models, err := s.activeChatModels()
+	models, enabledModels, err := s.activeChatModelsWithStats()
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +103,13 @@ func (s *chatService) Context(userID, articleID uint) (*response.ChatContextResp
 		// 这不是错误：后台还没配对话模型时，前台面板要能正常打开并说明原因，
 		// 而不是弹一个红色报错。返回 200 + enabled:false 是刻意的。
 		resp.Enabled = false
-		resp.Reason = "尚未配置可用的对话模型，请联系管理员"
+		if enabledModels > 0 {
+			// 配了模型但全被「工具能力探测」过滤掉了：必须说清是哪种情况，
+			// 否则管理员会去查数据库为什么「明明配了却提示没配」。
+			resp.Reason = "已配置的对话模型不支持检索工具，请在后台「AI 模型」里重新检测"
+		} else {
+			resp.Reason = "尚未配置可用的对话模型，请联系管理员"
+		}
 	} else {
 		resp.Enabled = true
 		resp.DefaultModelID = s.defaultModelID(models, sessions)
@@ -384,18 +390,39 @@ func (s *chatService) RecordToolMessage(ctx context.Context, m *entity.ChatToolM
 }
 
 func (s *chatService) activeChatModels() ([]*response.ChatModelItem, error) {
+	out, _, err := s.activeChatModelsWithStats()
+	return out, err
+}
+
+// activeChatModelsWithStats 额外返回「启用中的对话模型总数」。
+//
+// 用途是把两种「一个模型都没有」区分开：
+//   - 总数 0       → 管理员压根没配（「尚未配置可用的对话模型」）
+//   - 总数 >0 但被过滤光 → 配了，但都被探测为不支持工具（提示去后台重新检测）
+//
+// 否则模型明明存在且启用，界面却说「尚未配置」，管理员会去查数据库。
+func (s *chatService) activeChatModelsWithStats() ([]*response.ChatModelItem, int, error) {
 	list, err := s.llmCfg.ListByType(1)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := make([]*response.ChatModelItem, 0, len(list))
+	enabledTotal := 0
 	for _, m := range list {
 		if m.Status != 1 {
 			continue
 		}
+		enabledTotal++
+		// 探测确认「不会调用工具」的模型不出现在助手列表里。
+		// 让它可选的结果是：用户选了它、提问、永远得到「没有检索到资料」，
+		// 而管理员从后台看不出任何原因——这比少一个选项糟糕得多。
+		// nil（从没探测过）仍然放行：不能让加字段这个动作把存量模型全下架。
+		if m.SupportsTools != nil && !*m.SupportsTools {
+			continue
+		}
 		out = append(out, &response.ChatModelItem{ID: m.ID, Model: m.Model})
 	}
-	return out, nil
+	return out, enabledTotal, nil
 }
 
 func containsModel(models []*response.ChatModelItem, id uint) bool {

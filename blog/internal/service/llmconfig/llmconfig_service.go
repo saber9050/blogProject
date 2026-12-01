@@ -174,6 +174,17 @@ func (s *llmConfigService) Create(req *request.CreateLLMConfigRequest) (*respons
 		return nil, errors.NewWithErr(errors.CodeInternalError, "创建模型配置失败", err)
 	}
 
+	// 对话模型：异步探测「会不会调工具」，结果写回 supports_tools。
+	//
+	// 为什么异步 + 为什么不在入库前拦：探测最慢要 25 秒（实测 GLM-Z1），
+	// 同步做会让「保存配置」这个动作卡到超时；而且「不支持工具」不等于
+	// 「配置不可用」——它仍可能用于将来的摘要类功能，只是不该出现在助手里。
+	if modelType == entity.ModelTypeChat {
+		probeCfg := cfg
+		probeID := m.ID
+		go s.runToolProbe(probeID, probeCfg)
+	}
+
 	return toResponse(m), nil
 }
 
@@ -258,6 +269,43 @@ func (s *llmConfigService) Update(id uint, req *request.UpdateLLMConfigRequest) 
 		return errors.NewWithErr(errors.CodeInternalError, "更新模型配置失败", err)
 	}
 	return nil
+}
+
+// ProbeTools 手动探测对话模型的工具调用能力。
+//
+// 与创建时的异步探测共用同一个 go 函数，区别只是这里同步返回结论，
+// 好让管理员点完按钮就知道结果（否则只能反复刷新列表猜）。
+func (s *llmConfigService) ProbeTools(id uint) (*response.ToolProbeResponse, error) {
+	m, err := s.repo.FindByID(id)
+	if err != nil {
+		logger.Error("读取模型配置失败", zap.Uint("id", id), zap.Error(err))
+		return nil, errors.NewWithErr(errors.CodeInternalError, "读取配置失败", err)
+	}
+	if m == nil {
+		return nil, errors.New(errors.CodeNotFound, "配置不存在")
+	}
+	if m.Type != entity.ModelTypeChat {
+		return nil, errors.New(errors.CodeBadRequest, "只有对话模型需要探测工具调用能力")
+	}
+
+	supported, probeErr := probeSupportsTools(context.Background(), s.toClientConfig(m))
+	if probeErr != nil {
+		// 不把原始错误给前端：上游响应体里可能有端点、key 片段
+		return &response.ToolProbeResponse{
+			Probed:  false,
+			Message: "探测没有得出结论（超时或网络异常），请稍后重试",
+		}, nil
+	}
+	if err := s.repo.UpdateFields(id, map[string]interface{}{"supports_tools": supported}); err != nil {
+		logger.Error("写回探测结果失败", zap.Uint("id", id), zap.Error(err))
+		return nil, errors.NewWithErr(errors.CodeInternalError, "保存探测结果失败", err)
+	}
+
+	msg := "支持工具调用"
+	if !supported {
+		msg = "不支持工具调用，不会出现在文章助手的模型列表里"
+	}
+	return &response.ToolProbeResponse{Supported: supported, Probed: true, Message: msg}, nil
 }
 
 // Delete 删除配置
@@ -385,18 +433,19 @@ func (s *llmConfigService) toClientConfig(m *entity.AIModelConfig) llmclient.Con
 // toResponse 实体转响应（密钥脱敏）
 func toResponse(m *entity.AIModelConfig) *response.LLMConfigResponse {
 	return &response.LLMConfigResponse{
-		ID:           m.ID,
-		BaseURL:      m.BaseURL,
-		APIKeyMasked: maskKey(m.APIKey),
-		Model:        m.Model,
-		Type:         m.Type,
-		Dimension:    m.Dimension,
-		TimeoutSec:   m.TimeoutSec,
-		MaxTokens:    m.MaxTokens,
-		Temperature:  m.Temperature,
-		Status:       m.Status,
-		CreatedAt:    m.CreatedAt.Format(time.RFC3339),
-		UpdatedAt:    m.UpdatedAt.Format(time.RFC3339),
+		ID:            m.ID,
+		BaseURL:       m.BaseURL,
+		APIKeyMasked:  maskKey(m.APIKey),
+		Model:         m.Model,
+		Type:          m.Type,
+		Dimension:     m.Dimension,
+		TimeoutSec:    m.TimeoutSec,
+		MaxTokens:     m.MaxTokens,
+		Temperature:   m.Temperature,
+		Status:        m.Status,
+		SupportsTools: m.SupportsTools,
+		CreatedAt:     m.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:     m.UpdatedAt.Format(time.RFC3339),
 	}
 }
 

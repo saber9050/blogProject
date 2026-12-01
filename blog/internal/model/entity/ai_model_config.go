@@ -35,6 +35,15 @@ type AIModelConfig struct {
 	MaxTokens   int     `gorm:"default:2048;comment:最大生成token" json:"max_tokens"`
 	Temperature float64 `gorm:"default:0.3;comment:采样温度" json:"temperature"`
 	Status      int8    `gorm:"type:smallint;not null;comment:状态:1启用,0禁用" json:"status"`
+	// SupportsTools 该对话模型是否真的会调用工具（function calling）。
+	//
+	// 三态设计：nil = 从未探测过（按「可用」处理，避免加了字段就把存量模型全下架）、
+	// true = 探测确认会调、false = 探测确认不会调/直接拒绝（不出现在前台助手下拉里）。
+	//
+	// 为什么必须有这个字段：实测 GLM-Z1-9B 在硅基流动上带 tools 直接 400，
+	// Qwen2.5-7B 则收下 tools 但从不调用——两者都会让助手退化成「没有检索到资料」，
+	// 而管理员从后台完全看不出原因。
+	SupportsTools *bool `gorm:"comment:是否支持工具调用,null=未探测" json:"supports_tools"`
 }
 
 func (AIModelConfig) TableName() string {
