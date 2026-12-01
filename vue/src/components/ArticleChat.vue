@@ -145,10 +145,14 @@
                       <span v-if="st.running" class="ai-chat__step-live">检索中…</span>
                       <template v-else>
                         <span v-if="st.hits > 0">命中 {{ st.hits }} 段</span>
+                        <!-- hits=0 有两种完全不同的原因：真没命中，或压根没查
+                             （资料预算用完 / 检索范围为空）。后者后端会带 note，
+                             直接显示 note 才不会被误读成「检索失败」。 -->
+                        <span v-else-if="st.note" class="ai-chat__step-none">{{ st.note }}</span>
                         <span v-else class="ai-chat__step-none">未命中</span>
                         <span> · {{ st.chars }} 字 · {{ st.ms }}ms</span>
                       </template>
-                      <span v-if="st.degraded" class="ai-chat__step-degraded">
+                      <span v-if="st.degraded && st.hits > 0" class="ai-chat__step-degraded">
                         · {{ st.note || '降级' }}
                       </span>
                     </p>
@@ -689,10 +693,16 @@ async function onModelChange(e: Event) {
   }
 }
 
+// 历史请求序号：快速连点会话时，先发的响应可能后到，
+// 不比对序号就会用 A 的消息覆盖已经切到 B 的列表。
+let historySeq = 0
+
 async function loadHistory(id: number) {
+  const seq = ++historySeq
   loadingHistory.value = true
   try {
     const res = await fetchChatMessages(id, 0, 30)
+    if (seq !== historySeq) return
     messages.value = res.list.map((m) => ({
       key: `db-${m.id}`,
       id: m.id,
@@ -711,13 +721,20 @@ async function loadHistory(id: number) {
       rounds: m.steps?.length || 0
     }))
     scrollToBottom()
-  } catch {
-    // 会话可能已在别处被删除：清掉本地记录回到空态，不弹错误（不是用户操作失误）
-    localStorage.removeItem(lastSessionKey())
-    sessionId.value = 0
-    messages.value = []
+  } catch (e: any) {
+    if (seq !== historySeq) return
+    if (e?.response?.status === 404) {
+      // 只有「会话确实没了」才清本地记录：清掉后下次打开回到空态，不弹错误。
+      localStorage.removeItem(lastSessionKey())
+      sessionId.value = 0
+      messages.value = []
+    } else {
+      // 断网 / 500 / 超时都不是「会话没了」。旧实现把它们一并当成删除，
+      // 用户会看到对话凭空消失——这里保留状态，只提示重试。
+      showToast('加载对话失败，请稍后重试', 'error')
+    }
   } finally {
-    loadingHistory.value = false
+    if (seq === historySeq) loadingHistory.value = false
   }
 }
 
@@ -869,6 +886,13 @@ async function onComposerSend(payload: ComposerPayload) {
             m.interrupted = done.interrupted
             m.streaming = false
             m.rounds = done.rounds
+            // 拒答 / 零检索：后端已把正文换成固定文案，流式期间推出去的内容必须用
+            // done.content 覆盖掉——否则气泡里会是「没有检索到资料」+ 一大段编造正文。
+            // 同时把未结束的检索步骤收尾，避免面板一直转圈。
+            if ((done.refused || done.no_retrieval) && done.content) {
+              m.content = done.content
+              if (m.steps) m.steps.forEach((st) => (st.running = false))
+            }
             // 以服务端记录为准覆盖本地拼的步骤：
             // 流式期间是靠 tool 事件一帧帧拼的，任何一帧丢了过程就残缺，
             // 而 done 里的 steps 是 tool 自己写的权威数据（含耗时、命中数、降级原因）。
@@ -901,6 +925,9 @@ async function onComposerSend(payload: ComposerPayload) {
             if (rest) m.content += rest
             m.streaming = false
             m.error = message
+            // 步骤必须收尾：stepsTitle 优先看「有没有 running」，
+            // 不清的话面板会永远显示「正在检索资料…」，状态点也一直在闪。
+            if (m.steps) m.steps.forEach((st) => (st.running = false))
           })
         }
       },
@@ -912,6 +939,8 @@ async function onComposerSend(payload: ComposerPayload) {
     patchMsg(asstKey, (m) => {
       if (rest) m.content += rest
       m.streaming = false
+      // 同 onError：中断/断网时也要把未完成的步骤收尾
+      if (m.steps) m.steps.forEach((st) => (st.running = false))
       // 用户主动停止不算错误，保留已生成的内容
       if (e?.name === 'AbortError') {
         m.interrupted = true

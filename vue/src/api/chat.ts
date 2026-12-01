@@ -219,6 +219,14 @@ export interface StreamDone {
    * done 里带一份权威数据，前端以它为准覆盖本地 —— 这是「过程一定会显示出来」的保证。
    */
   steps: ChatStep[]
+  /**
+   * 最终正文。**只在 `refused` / `no_retrieval` 为真时出现。**
+   *
+   * 这两种情况下后端已经把回答换成了固定文案，但流式期间模型吐出的内容
+   * 已经渲染在气泡里了；前端收到后必须用它覆盖，否则会出现
+   * 「这次没有检索到资料」后面跟着一大段模型编的正文。
+   */
+  content?: string
 }
 
 export interface StreamHandlers {

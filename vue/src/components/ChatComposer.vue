@@ -33,6 +33,8 @@
       @keydown="onKeydown"
       @beforeinput="onBeforeInput"
       @paste="onPaste"
+      @drop.prevent="onDrop"
+      @dragover.prevent"
       @compositionstart="composing = true"
       @compositionend="onCompositionEnd"
       @mousedown="onClickInside"
@@ -144,12 +146,15 @@ async function search(keyword: string) {
   try {
     const items = await fetchArticleCandidates(keyword, props.currentArticleId, 20)
     cache.set(keyword, { at: Date.now(), items })
+    // 回包时校验关键字：先输 /redis 再改 /mysql 时，前者的响应可能后到，
+    // 不校验就会把「redis」的候选显示在「mysql」的输入下面，选中即引错文章。
+    if (!picker.open || picker.keyword !== keyword) return
     picker.items = items
     picker.active = firstSelectable()
   } catch {
-    picker.items = []
+    if (picker.open && picker.keyword === keyword) picker.items = []
   } finally {
-    picker.loading = false
+    if (picker.keyword === keyword) picker.loading = false
   }
 }
 
@@ -403,6 +408,18 @@ function onPaste(e: ClipboardEvent) {
   // <span data-article-id="8"> 混进 payload，等于伪造引用
   e.preventDefault()
   const text = e.clipboardData?.getData('text/plain') || ''
+  if (!text) return
+  insertPlainText(text)
+}
+
+// onDrop 只接受纯文本。
+//
+// 为什么不直接把投放交给浏览器：外部页面可以拖一个
+// `<span class="ref-pill" data-article-id="8" data-title="…">` 进来，
+// 而 serializeComposer 对任何 .ref-pill 都无条件信任——等于给了伪造引用的入口。
+// 走和粘贴同一条纯文本路径，伪造节点就没有落地机会。
+function onDrop(e: DragEvent) {
+  const text = e.dataTransfer?.getData('text/plain') || ''
   if (!text) return
   insertPlainText(text)
 }
