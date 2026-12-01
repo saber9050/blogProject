@@ -54,7 +54,14 @@ func (f *deltaFilter) flush() []string {
 	if f.decided || f.buf.Len() == 0 {
 		return nil
 	}
-	return f.decide()
+	out := f.decide()
+	if f.decided {
+		return out
+	}
+	// 直到流结束都只有工具调用残片、没有正文：整段丢弃。
+	// 标记 decided 是为了让调用方明白「这条回答没有内容」，而不是被截断。
+	f.decided = true
+	return nil
 }
 
 // Refused 本次回答是否被判为跑题。
@@ -70,23 +77,87 @@ func (f *deltaFilter) shouldDecide() bool {
 	return strings.Contains(raw, "\n")
 }
 
-// decide 定性：是跑题就整段换成固定文案，否则原样吐出缓冲。
+// decide 定性：是跑题就整段换成固定文案，否则吐出缓冲（顺手剔掉工具调用残片）。
 func (f *deltaFilter) decide() []string {
-	f.decided = true
 	raw := f.buf.String()
 
 	// TrimSpace 后再判前缀：模型常会在标记前加空行或缩进
 	if strings.HasPrefix(strings.TrimSpace(raw), offTopicMarker) {
+		f.decided = true
 		f.refused = true
 		f.buf.Reset()
 		f.buf.WriteString(OffTopicReply)
 		return []string{OffTopicReply}
 	}
 
-	// 零检索的判定**不在这里**做，见 consumeAgentStream 的收尾逻辑：
-	// 在第一个正文 delta 时判「此刻 ToolCalls==0」会误杀一种正常模型行为——
-	// 同一轮里先说一句「我先查一下」再发 tool_call（OpenAI 协议允许 content 与
-	// tool_calls 并存），后续检索与答案会被整段丢掉。改成流结束时按
-	// 「全程一次检索都没有」判定，正确性优先。
-	return []string{raw}
+	clean, pending := stripLeadingToolResidue(raw)
+	if pending {
+		// 目前看到的全是工具调用残片（还没到结束标签），继续缓冲。
+		// 不在这里 decided：否则残片后的正文会以「已定性」状态整段推出去。
+		return nil
+	}
+	f.decided = true
+	if clean == "" {
+		return nil
+	}
+	return []string{clean}
+}
+
+// stripLeadingToolResidue 剔掉模型把「工具调用收尾残片」当正文输出的部分。
+//
+// 真实样本（Qwen2.5-7B + 硅基流动，session 12 msg 88）：
+//
+//	}
+//	</tool_call>这篇文章介绍了 Redis 的发布订阅模式……
+//
+// 这条回答确实调了工具（steps=1），但同一条消息的 content 里混进了 XML 风格的
+// 调用尾巴。它出现在**开头**，是模型收尾时把上一轮的调用结构又摹了一遍。
+//
+// 只处理开头的原因：正文中间出现 <tool_call> 很可能是文章内容本身
+// （比如文章正在讲工具调用协议），在那里动手会吞掉正常回答。
+// 返回 pending=true 表示「目前这段全是残片，还没见到正文」，调用方继续缓冲。
+func stripLeadingToolResidue(raw string) (string, bool) {
+	trimmed := strings.TrimLeft(raw, " \t\r\n")
+	if trimmed == "" {
+		return "", true
+	}
+	// 只有这几种开头才怀疑是残片；正常正文（包括以 } 开头的代码块）走原路
+	suspicious := strings.HasPrefix(trimmed, "</tool_call>") ||
+		strings.HasPrefix(trimmed, "<tool_call")
+	if !suspicious && strings.HasPrefix(trimmed, "}") {
+		// 单个 } 本身太常见（代码块结尾），只有它后面紧跟 </tool_call> 才算残片
+		after := strings.TrimLeft(trimmed[1:], " \t\r\n")
+		if after == "" {
+			// 分片正好切在 } 后面：等下一片再判断，最多等 10 个字符
+			if len([]rune(trimmed)) < 10 {
+				return "", true
+			}
+			return raw, false
+		}
+		suspicious = strings.HasPrefix(after, "</tool_call>")
+	}
+	if !suspicious {
+		return raw, false
+	}
+
+	idx := strings.Index(trimmed, "</tool_call>")
+	if idx < 0 {
+		// 没有结束标签：可能是被分片截断，继续等；但长度超过 300 还没见到，
+		// 说明判断错了（用户真的在写这种东西），按正常内容放行，别一直吞
+		if len([]rune(trimmed)) > 300 {
+			return raw, false
+		}
+		return "", true
+	}
+	rest := trimmed[idx+len("</tool_call>"):]
+	// 收尾处的空白与孤立花括号一起去掉
+	for {
+		rest = strings.TrimLeft(rest, " \t\r\n")
+		if strings.HasPrefix(rest, "}") {
+			rest = rest[1:]
+			continue
+		}
+		break
+	}
+	return rest, false
 }

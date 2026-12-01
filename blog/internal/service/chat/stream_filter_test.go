@@ -130,3 +130,91 @@ func TestDeltaFilterOffTopicDropsRemainingDeltas(t *testing.T) {
 		t.Fatalf("实际 %q", out.String())
 	}
 }
+
+// TestStripToolCallResidue 工具调用残片不能进正文。
+//
+// 真实样本（session 12 msg 88）：Qwen 确实调了工具，但同一条消息的 content
+// 开头是
+//
+//	}
+//	</tool_call>这篇文章介绍了 Redis 的发布订阅模式……
+//
+// 是模型收尾时把上一轮的调用结构又摹了一遍，用户看到回答从一行 XML 开始。
+func TestStripToolCallResidue(t *testing.T) {
+	t.Run("单段残片被剔掉", func(t *testing.T) {
+		f := &deltaFilter{}
+		var out strings.Builder
+		for _, s := range f.feed("}\n</tool_call>这篇文章介绍了 Redis。") {
+			out.WriteString(s)
+		}
+		for _, s := range f.flush() {
+			out.WriteString(s)
+		}
+		if strings.Contains(out.String(), "</tool_call>") {
+			t.Fatalf("残片泄漏: %q", out.String())
+		}
+		if out.String() != "这篇文章介绍了 Redis。" {
+			t.Fatalf("正文不对: %q", out.String())
+		}
+	})
+
+	t.Run("分片切开也能剔掉", func(t *testing.T) {
+		f := &deltaFilter{}
+		var out strings.Builder
+		for _, s := range f.feed("}") {
+			out.WriteString(s)
+		}
+		for _, s := range f.feed("\n</tool_call>正文来了") {
+			out.WriteString(s)
+		}
+		for _, s := range f.flush() {
+			out.WriteString(s)
+		}
+		if out.String() != "正文来了" {
+			t.Fatalf("实际 %q", out.String())
+		}
+	})
+
+	t.Run("带 <tool_call> 起头的也剔掉", func(t *testing.T) {
+		f := &deltaFilter{}
+		var out strings.Builder
+		for _, s := range f.feed(`<tool_call>{"query":"redis"}</tool_call>正文`) {
+			out.WriteString(s)
+		}
+		for _, s := range f.flush() {
+			out.WriteString(s)
+		}
+		if out.String() != "正文" {
+			t.Fatalf("实际 %q", out.String())
+		}
+	})
+
+	t.Run("正常代码块结尾的 } 不受影响", func(t *testing.T) {
+		f := &deltaFilter{}
+		var out strings.Builder
+		body := "}\n这段是 Markdown 代码块之后的正文。"
+		for _, s := range f.feed(body) {
+			out.WriteString(s)
+		}
+		for _, s := range f.flush() {
+			out.WriteString(s)
+		}
+		if out.String() != body {
+			t.Fatalf("不该动正常内容，实际 %q", out.String())
+		}
+	})
+
+	t.Run("整条只有残片时输出为空", func(t *testing.T) {
+		f := &deltaFilter{}
+		var out strings.Builder
+		for _, s := range f.feed("}\n</tool_call>") {
+			out.WriteString(s)
+		}
+		for _, s := range f.flush() {
+			out.WriteString(s)
+		}
+		if out.String() != "" {
+			t.Fatalf("应整段丢弃，实际 %q", out.String())
+		}
+	})
+}
