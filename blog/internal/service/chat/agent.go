@@ -110,6 +110,11 @@ func (b *agentBuilder) get(ctx context.Context, configID uint) (*agentEntry, err
 				Tools: []tool.BaseTool{b.tool},
 				// 次数闸 + 单次超时 + 「最后一次」提示，全部在工具层（见 toolguard.go）
 				ToolCallMiddlewares: []compose.ToolMiddleware{{Invokable: toolGuard}},
+				// 串行执行同一轮的多个 tool_call（默认是并行的）。
+				// 三个理由：① 并行检索本来就在查同一批文章，Seen 去重后纯浪费时间；
+				// ② 并行时事件里的 round 只能靠 Rounds+i 反推，容易错位；
+				// ③ Scope 的步骤/引用虽然加了锁，但不并发是最省心的正确性保障。
+				ExecuteSequentially: true,
 				// 模型给的工具名对不上时（实测 Qwen2.5-7B 会丢 function.name），
 				// 不要抛 NodeRunError 掐断整轮，而是按检索兜底执行。
 				// 没有它，小模型上就是「每次都红框、永远不检索」。

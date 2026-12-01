@@ -47,6 +47,8 @@ const (
 	// 全文降级的截断长度：当前文章放宽，引用文章从严。
 	fullTextCurrentChars = 5000
 	fullTextRefChars     = 1500
+	// 预算不足时，截断后剩余不足这个长度就不装了——几十个字既回答不了问题，又白占上下文。
+	fullTextMinSegmentChars = 80
 )
 
 // SearchResult 一次检索的产物。
@@ -92,13 +94,28 @@ func (s *chatService) Search(ctx context.Context, sc *Scope, rawQuery string) (S
 	}
 
 	clean := cleanQuery(rawQuery)
+	// 语义路用**原句**：向量检索吃的是语义，清洗掉的「为什么/怎么」恰恰是语境的一部分。
+	// 关键词路才需要用清洗后的词（trgm 对虚词敏感）。原句为空（只有空白）才退化到 clean。
+	semanticQuery := strings.TrimSpace(rawQuery)
+	if semanticQuery == "" {
+		semanticQuery = clean
+	}
+	if semanticQuery == "" {
+		// 两路都没有可用的检索词：直接全文兜底。
+		// 不标 degraded —— 这是「问句里没有实词」的正常情况，不是检索故障。
+		text, err := s.fullTextFallback(ctx, sc, remaining)
+		if err != nil {
+			return SearchResult{}, err
+		}
+		return SearchResult{Text: text, Note: "问句中没有可检索的词，已退回全文"}, nil
+	}
 	idsLiteral := toPGIntArray(ids)
 
 	var semRows, kwRows []*repo.RetrievedChunk
 
 	// 语义路。向量模型不可用 / 调用失败都只降级，不中断——
 	// 关键词路仍然能召回专有名词，用户不该因为向量服务抖动就完全不能问。
-	if vec, err := s.embedQuery(ctx, clean); err != nil {
+	if vec, err := s.embedQuery(ctx, semanticQuery); err != nil {
 		logger.Warn("问题向量化失败，本次跳过语义检索", zap.Error(err))
 		sc.Degraded = true
 	} else {
@@ -148,11 +165,23 @@ func (s *chatService) Search(ctx context.Context, sc *Scope, rawQuery string) (S
 		sections = directSections(fused)
 	}
 
-	text, refs := assembleContext(sc, sections, remaining)
+	text, refs, usedSections := assembleContext(sc, sections, remaining)
 	// 记录本轮实际用到的块，供落库与前端展示
 	sc.Refs = append(sc.Refs, refs...)
+	// ⚠️ 去重要按**整节**记，不能只记命中块：父块扩展会把同节的邻居块一起拼进资料，
+	// 那些邻居块没进 refs。只记命中块的话，下一轮它们会以「新命中」的身份再被拼一次，
+	// 同一节内容在上下文里出现两遍，Hits 也被高估。
+	used := make(map[uint]struct{}, len(refs)*3)
+	for _, sec := range usedSections {
+		for _, cid := range sec.chunkIDs {
+			used[cid] = struct{}{}
+		}
+	}
 	for _, r := range refs {
-		sc.Seen[r.ChunkID] = struct{}{}
+		used[r.ChunkID] = struct{}{}
+	}
+	for cid := range used {
+		sc.Seen[cid] = struct{}{}
 	}
 	if text == "" {
 		text, err := s.fullTextFallback(ctx, sc, remaining)
@@ -440,7 +469,10 @@ func directSections(fused []*fusedChunk) []*section {
 // 三条上限同时生效：单次 ≤4 段、≤2500 字、整个请求累计 ≤6000 字（remaining）。
 // 「当前文章先装」是刻意的：它是主体，引用文章只是补充。
 // 也不做「每篇保底」——引满 7 篇时均分每篇只剩 400 字，每篇都不完整，反而更难答。
-func assembleContext(sc *Scope, sections []*section, remaining int) (string, []entity.ChatRefChunk) {
+//
+// 返回实际装进资料的 section 列表：调用方要按它的 chunkIDs 记去重（父子块拼接会带入
+// 邻居块，只记命中块会导致下一轮重复注入同一节）。
+func assembleContext(sc *Scope, sections []*section, remaining int) (string, []entity.ChatRefChunk, []*section) {
 	// 当前文章优先，其余按 RRF 分降序
 	sort.SliceStable(sections, func(i, j int) bool {
 		ci := sections[i].articleID == sc.CurrentArticleID
@@ -453,6 +485,7 @@ func assembleContext(sc *Scope, sections []*section, remaining int) (string, []e
 
 	var b strings.Builder
 	refs := make([]entity.ChatRefChunk, 0, singleCallMaxSegments)
+	usedSections := make([]*section, 0, singleCallMaxSegments)
 	used := 0
 	n := 0
 	// 单次预算还要再被「整个请求的剩余额度」压一次：第 5 轮检索时通常只剩几百字。
@@ -466,17 +499,33 @@ func assembleContext(sc *Scope, sections []*section, remaining int) (string, []e
 			continue
 		}
 		body := truncateRunes(sec.content, sectionMaxChars)
-		size := len([]rune(body))
-		// 第一段无论多长都装：至少要给模型一点真材料，否则整次检索等于白做。
-		// 后续段落装不下就跳过、继续看下一段（后面的可能更短），而不是直接 break。
-		if n > 0 && used+size > budget {
-			continue
+		// 段头 `[n] 《标题》· 小节路径` 也会真实进入模型上下文，必须计入预算。
+		// 不计的话 4 段的段头能多吃 300 字以上，6000 字的总预算悄悄超支。
+		header := fmt.Sprintf("[%d] 《%s》· %s\n", n+1, sec.articleTitle, sec.headingPath)
+		overhead := len([]rune(header)) + 2 // 段间空行
+		size := len([]rune(body)) + overhead
+
+		if used+size > budget {
+			// ⚠️ 首段同样受预算约束：旧实现「第一段无论多长都装」会让一次 2500 字的装配
+			// 塞进只剩 278 字额度的请求里，直接导致总预算超支（实测 6926/6000）。
+			// 现在改成按剩余额度截断，同时保留「至少给模型一点真材料」的本意。
+			avail := budget - used - overhead
+			if avail < fullTextMinSegmentChars {
+				continue
+			}
+			body = truncateRunes(body, avail)
+			if body == "" {
+				continue
+			}
+			size = len([]rune(body)) + overhead
 		}
 
 		n++
 		used += size
-		b.WriteString(fmt.Sprintf("[%d] 《%s》· %s\n%s\n\n",
-			n, sec.articleTitle, sec.headingPath, body))
+		b.WriteString(header)
+		b.WriteString(body)
+		b.WriteString("\n\n")
+		usedSections = append(usedSections, sec)
 
 		if sec.hitChunk != nil {
 			refs = append(refs, entity.ChatRefChunk{
@@ -488,7 +537,7 @@ func assembleContext(sc *Scope, sections []*section, remaining int) (string, []e
 			})
 		}
 	}
-	return strings.TrimSpace(b.String()), refs
+	return strings.TrimSpace(b.String()), refs, usedSections
 }
 
 // ===== ④ 全文降级 =====
@@ -505,6 +554,11 @@ func (s *chatService) fullTextFallback(ctx context.Context, sc *Scope, remaining
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return "", err
+		}
+		// 同一篇全文只注入一次：多轮检索里若每轮都退全文，同一篇 5000 字会被塞 5 遍，
+		// 预算立刻耗尽，而模型看到的还是同一份内容。
+		if _, done := sc.FullTextInjected[id]; done {
+			continue
 		}
 		text, err := s.repo.ArticleText(id)
 		if err != nil {
@@ -527,6 +581,10 @@ func (s *chatService) fullTextFallback(ctx context.Context, sc *Scope, remaining
 			break
 		}
 		n++
+		if sc.FullTextInjected == nil {
+			sc.FullTextInjected = make(map[uint]struct{}, len(ids))
+		}
+		sc.FullTextInjected[id] = struct{}{}
 		b.WriteString(fmt.Sprintf("[%d] 《%s》· 全文（未切分）\n%s\n\n", n, title, body))
 	}
 

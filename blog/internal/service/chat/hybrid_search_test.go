@@ -124,7 +124,7 @@ func TestAssembleContextPrefersCurrentArticle(t *testing.T) {
 			hitChunk: &repo.RetrievedChunk{ID: 200, ArticleID: 12}},
 	}
 
-	text, refs := assembleContext(sc, sections, totalMaxChars)
+	text, refs, _ := assembleContext(sc, sections, totalMaxChars)
 
 	// RRF 分低的当前文章必须排在前面：它是主体，引用只是补充
 	if !strings.HasPrefix(text, "[1] 《本文》") {
@@ -146,14 +146,54 @@ func TestAssembleContextRespectsBudget(t *testing.T) {
 		})
 	}
 
-	text, _ := assembleContext(sc, sections, 6000)
+	text, _, _ := assembleContext(sc, sections, 6000)
 	// 单次上限 2500 字 + 4 段，两个都要生效
 	if n := strings.Count(text, "[1] ") + strings.Count(text, "[2] ") + strings.Count(text, "[3] ") +
 		strings.Count(text, "[4] ") + strings.Count(text, "[5] "); n > singleCallMaxSegments {
 		t.Fatalf("段数超过单次上限 %d，实际 %d", singleCallMaxSegments, n)
 	}
-	if len([]rune(text)) > singleCallMaxChars+200 {
-		t.Fatalf("字符数明显超过单次上限 %d，实际 %d", singleCallMaxChars, len([]rune(text)))
+	// 段头也算实际注入字数，所以这里必须是硬上限，不能留余量
+	if len([]rune(text)) > singleCallMaxChars {
+		t.Fatalf("超出单次字数上限 %d，实际 %d", singleCallMaxChars, len([]rune(text)))
+	}
+}
+
+// TestAssembleContextTruncatesFirstSegmentWhenBudgetTight 首段也必须服从剩余预算。
+//
+// 旧实现「第一段无论多长都装」，导致 2500 字的段被塞进只剩几百字的额度里，
+// 整个请求的资料量实测冲到 6926/6000。
+func TestAssembleContextTruncatesFirstSegmentWhenBudgetTight(t *testing.T) {
+	sc := &Scope{CurrentArticleID: 12}
+	sections := []*section{{
+		articleID: 12, articleTitle: "本文", headingPath: "小节",
+		content:  strings.Repeat("字", 2000),
+		hitChunk: &repo.RetrievedChunk{ID: 1, ArticleID: 12},
+	}}
+
+	text, refs, used := assembleContext(sc, sections, 300)
+	if n := len([]rune(text)); n > 300 {
+		t.Fatalf("首段应被截断到剩余额度内，实际 %d 字 (>300)", n)
+	}
+	if len(text) == 0 {
+		t.Fatal("至少要给出一点资料，不能整段丢掉")
+	}
+	if len(refs) != 1 || len(used) != 1 {
+		t.Fatalf("截断后仍应算作已装配一段，refs=%d used=%d", len(refs), len(used))
+	}
+}
+
+// TestAssembleContextSkipsWhenRemainingTooSmall 剩余额度连一段都装不下时直接跳过。
+func TestAssembleContextSkipsWhenRemainingTooSmall(t *testing.T) {
+	sc := &Scope{CurrentArticleID: 12}
+	sections := []*section{{
+		articleID: 12, articleTitle: "本文", headingPath: "小节",
+		content:  strings.Repeat("字", 500),
+		hitChunk: &repo.RetrievedChunk{ID: 1, ArticleID: 12},
+	}}
+
+	text, refs, used := assembleContext(sc, sections, 20)
+	if text != "" || len(refs) != 0 || len(used) != 0 {
+		t.Fatalf("额度不足时不该硬塞，实际 text=%q refs=%d used=%d", text, len(refs), len(used))
 	}
 }
 

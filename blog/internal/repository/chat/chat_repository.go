@@ -424,7 +424,11 @@ func (r *chatRepository) SemanticSearch(vec pgvector.Vector, idsLiteral string,
 		       c.embedding <=> ? AS dist,
 		       row_number() OVER (PARTITION BY c.article_id ORDER BY c.embedding <=> ?) AS rn
 		FROM article_chunks c
+		-- vector_status = 3：只有「已按当前正文完成向量化」的文章才允许召回。
+		-- 不加这条的话，文章改过正文（status 被打回 0）之后，模型仍在用旧块回答，
+		-- 而用户看到的是「它引用了文章里已经删掉的话」。
 		JOIN articles a ON a.id = c.article_id AND a.status = 1 AND a.deleted_at IS NULL
+		     AND a.vector_status = 3
 		WHERE c.article_id = ANY(?::bigint[])
 		  AND c.embedding IS NOT NULL
 	)
@@ -467,6 +471,7 @@ func (r *chatRepository) KeywordSearch(query, idsLiteral string,
 		       ) AS rn
 		FROM article_chunks c
 		JOIN articles a ON a.id = c.article_id AND a.status = 1 AND a.deleted_at IS NULL
+		     AND a.vector_status = 3
 		WHERE c.article_id = ANY(?::bigint[])
 	)
 	SELECT id, article_id, article_title, section_index, heading_path,
@@ -499,7 +504,9 @@ func (r *chatRepository) ListSectionChunks(keys []SectionKey) ([]*RetrievedChunk
 	sql := `
 	SELECT ` + chunkSelectColumns + `, 0 AS score
 	FROM article_chunks c
+	-- 这里也要过滤：召回层过滤了，父块扩展却把同节的过期块拼回整节，等于白过滤
 	JOIN articles a ON a.id = c.article_id AND a.status = 1 AND a.deleted_at IS NULL
+	     AND a.vector_status = 3
 	WHERE ` + strings.Join(conds, " OR ") + `
 	ORDER BY c.article_id, c.section_index, c.chunk_index`
 
@@ -512,7 +519,9 @@ func (r *chatRepository) ArticleText(id uint) (string, error) {
 	var rows []struct {
 		Content string
 	}
-	err := r.db.Raw(`SELECT content FROM articles WHERE id = ? AND deleted_at IS NULL`, id).Scan(&rows).Error
+	// status = 1：全文兜底同样是「前台可见内容」的出口，草稿正文绝不能从这里漏出去。
+	// 上层虽然已经校验过一遍，但那是请求开始时的状态——这里守住数据出口本身。
+	err := r.db.Raw(`SELECT content FROM articles WHERE id = ? AND status = 1 AND deleted_at IS NULL`, id).Scan(&rows).Error
 	if err != nil {
 		return "", err
 	}

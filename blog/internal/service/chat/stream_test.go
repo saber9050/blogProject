@@ -95,8 +95,8 @@ func TestConsumeAgentStreamToolThenAnswer(t *testing.T) {
 	// tool 自身会累加 Rounds/ToolCalls，这里模拟它执行过一次。
 	// ⚠️ 必须连 ToolCalls 一起模拟：零检索守卫看的就是它，
 	// 只设 Rounds 会被判定成「没检索过」，正文直接被替换成固定文案。
-	sc.Rounds = 1
-	sc.ToolCalls = 1
+	sc.rounds.Store(1)
+	sc.toolCalls.Store(1)
 
 	res := consumeAgentStream(context.Background(), iter, sink, sc)
 
@@ -179,7 +179,8 @@ func TestConsumeAgentStreamError(t *testing.T) {
 
 	sink := &recordSink{}
 	// 已检索过才谈得上"保留已生成内容"：零检索的内容本来就该被替换
-	sc := &Scope{ToolCalls: 1}
+	sc := &Scope{}
+	sc.toolCalls.Store(1)
 	res := consumeAgentStream(context.Background(), iter, sink, sc)
 
 	// 关键：出错时**已生成的内容不能丢**，否则用户既白等又白烧 token

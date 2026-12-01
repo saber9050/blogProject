@@ -18,7 +18,7 @@ import (
 func countingEndpoint(calls *int, sc *Scope) compose.InvokableToolEndpoint {
 	return func(ctx context.Context, in *compose.ToolInput) (*compose.ToolOutput, error) {
 		*calls++
-		sc.ToolCalls++
+		sc.AddToolCall()
 		return &compose.ToolOutput{Result: "检索结果"}, nil
 	}
 }

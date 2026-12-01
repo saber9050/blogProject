@@ -84,7 +84,7 @@ func consumeAgentStream(ctx context.Context, iter *adk.AsyncIterator[*adk.AgentE
 
 	var buf strings.Builder
 	// 零检索守卫：见到第一段正文时若 ToolCalls 还是 0，就判定它在凭标题编造
-	filter := &deltaFilter{hasRetrieval: func() bool { return sc.ToolCalls > 0 }}
+	filter := &deltaFilter{hasRetrieval: func() bool { return sc.ToolCallCount() > 0 }}
 	defer func() {
 		// 必须把缓冲区吐干净：短回答（不足 40 字）全在缓冲里，
 		// 不 flush 的话前端一个字都收不到——而「回答很短」是最常见的情况之一。
@@ -134,7 +134,7 @@ func consumeAgentStream(ctx context.Context, iter *adk.AsyncIterator[*adk.AgentE
 				chars = len([]rune(content))
 				hits = countSegments(content)
 			}
-			_ = sink.OnToolEnd(maxInt(sc.Rounds, 1), hits, chars, articles)
+			_ = sink.OnToolEnd(maxInt(sc.RoundCount(), 1), hits, chars, articles)
 			continue
 		}
 
@@ -255,7 +255,7 @@ func (a *toolCallAcc) emit(sink StreamSink, sc *Scope) {
 		}
 		// round = Rounds+1+i：并行调用时同一轮会返回多个 tool_call，
 		// 加 i 才能保证每个 start 的 round 唯一（前端按它配对 end）。
-		_ = sink.OnToolStart(sc.Rounds+1+i, name, extractQuery(c.Function.Arguments))
+		_ = sink.OnToolStart(sc.RoundCount()+1+i, name, extractQuery(c.Function.Arguments))
 	}
 }
 

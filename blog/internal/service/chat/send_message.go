@@ -185,7 +185,7 @@ func (s *chatService) SendMessage(ctx context.Context, userID, sessionID uint,
 	//   1. 模型不支持 function calling（deepseek-reasoner、部分本地模型）
 	//   2. base_url 是第三方网关，请求里的 tools 字段被丢掉
 	//   3. Instruction 被模型忽略（少见，但换模型后比例会变）
-	if sc.ToolCalls == 0 && !res.refused {
+	if sc.ToolCallCount() == 0 && !res.refused {
 		// 两种子情况要分开记，排查方向完全不同：
 		//   noRetrieval=true  → 模型输出了正文但没调工具，内容已被替换
 		//   noRetrieval=false → 模型一个字都没说（比如直接报错），无需替换
@@ -210,8 +210,8 @@ func (s *chatService) SendMessage(ctx context.Context, userID, sessionID uint,
 		Content:            res.content,
 		Model:              entry.modelName,
 		ModelFallback:      modelFallback,
-		Refs:               sc.Refs,
-		Steps:              sc.Steps,
+		Refs:               sc.RefsSnapshot(),
+		Steps:              sc.StepsSnapshot(),
 		ArticleRefs:        articleRefs,
 		SearchedArticles:   sc.ArticleIDs(),
 		PromptTokens:       res.promptTokens,
@@ -219,9 +219,9 @@ func (s *chatService) SendMessage(ctx context.Context, userID, sessionID uint,
 		Refused:            res.refused,
 		NoRetrieval:        res.noRetrieval,
 		Interrupted:        res.interrupted,
-		Rounds:             sc.Rounds,
-		ToolCalls:          sc.ToolCalls,
-		Degraded:           sc.Degraded,
+		Rounds:             sc.RoundCount(),
+		ToolCalls:          sc.ToolCallCount(),
+		Degraded:           sc.DegradedFlag(),
 	}
 
 	// 有错误且一个字都没生成：返回错误让 controller 决定怎么表达。

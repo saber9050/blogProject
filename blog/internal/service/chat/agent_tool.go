@@ -97,8 +97,13 @@ func runSearch(ctx context.Context, searcher contextSearcher, args *searchToolAr
 // 两条路必须走同一份计次与记录逻辑，否则步骤面板会缺记录、次数闸也会失效。
 func doSearch(ctx context.Context, searcher contextSearcher, query, arguments, toolCallID string) (string, error) {
 	sc := scopeFromCtx(ctx)
-	sc.ToolCalls++
-	sc.Rounds++
+	// 整段持锁：一次检索会同时更新计数、步骤、引用、预算与降级标记，
+	// 这些必须一起生效。eino 在工具层可能并行执行同一轮的多个 tool_call，
+	// 不锁的话 Seen（map）并发写直接 fatal。
+	sc.Lock()
+	defer sc.Unlock()
+
+	sc.AddToolCall()
 
 	// 先占位再回填：万一检索中途进程被杀，这条记录至少留下了「它当时在查什么」
 	stepIdx := sc.BeginStep(searchToolName, query)
@@ -172,7 +177,7 @@ func (b *agentBuilder) handleUnknownTool(ctx context.Context, name, input string
 		// 连检索词都取不出来：不猜要查什么，让模型基于已有信息收尾。
 		return "检索工具不可用。请基于已有信息回答；如果没有信息，请如实说明无法回答。", nil
 	}
-	if sc.ToolCalls >= maxToolCalls {
+	if sc.ToolCallCount() >= maxToolCalls {
 		return "检索次数已用完，请基于现有资料作答。不要再调用检索工具。", nil
 	}
 
@@ -184,7 +189,7 @@ func (b *agentBuilder) handleUnknownTool(ctx context.Context, name, input string
 		}
 		return "检索失败，请基于已有资料作答。", nil
 	}
-	if sc.ToolCalls == maxToolCalls {
+	if sc.ToolCallCount() == maxToolCalls {
 		out = "（本次检索已是最后一次，请基于已有资料作答）\n" + out
 	}
 	return out, nil

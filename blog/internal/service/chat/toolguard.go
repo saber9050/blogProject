@@ -43,7 +43,7 @@ func toolGuard(next compose.InvokableToolEndpoint) compose.InvokableToolEndpoint
 				zap.Uint("session_id", sc.SessionID))
 		}
 
-		if sc.ToolCalls >= maxToolCalls {
+		if sc.ToolCallCount() >= maxToolCalls {
 			// ⚠️ 返回 nil error 而不是 error：
 			// 返回 error 会被框架当成工具失败，可能触发重试或打乱循环。
 			// 返回一段正常文本，模型只会理解成「没有更多资料了」，然后基于已有内容作答。
@@ -77,7 +77,7 @@ func toolGuard(next compose.InvokableToolEndpoint) compose.InvokableToolEndpoint
 		// 第 5 次（最后一次）在结果开头加一句提示。
 		// 这不是提示词层的劝说，而是工具输出里的一个字段——它一定进模型上下文，
 		// 比在 Instruction 里写「最多查 5 次」可靠得多。
-		if sc.ToolCalls == maxToolCalls {
+		if sc.ToolCallCount() == maxToolCalls {
 			out.Result = "（本次检索已是最后一次，请基于已有资料作答）\n" + out.Result
 		}
 		return out, nil
