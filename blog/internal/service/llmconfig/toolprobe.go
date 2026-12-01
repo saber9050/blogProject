@@ -24,6 +24,9 @@ const (
 	// 25s 不是随手写的：实测 GLM-Z1 不带 tools 时要 16~25 秒才吐第一个字，
 	// 给 10 秒会把「慢但能用」的模型误判成不支持。
 	probeTimeout = 25 * time.Second
+	// toolProbeBudget 整个探测（含最多两次尝试与 4xx 对照）的总预算。
+	// 比两次 25s 之和小，避免保存配置时最坏等 50 秒。
+	toolProbeBudget = 40 * time.Second
 	// probeAttempts 探测次数。2 次是成本与稳定性的折中：实测 Qwen2.5-7B 这类
 	// 小模型不稳定（有时调工具、有时反问用户），一次判死会把能用的模型摘掉。
 	probeAttempts = 2
@@ -136,32 +139,21 @@ func probeMessages() []*schema.Message {
 	}
 }
 
-// runToolProbe 探测并把结果写回配置。
+// detectToolsSupport 在「新建前测试」里确认对话模型的工具调用能力。
 //
-// 只 warn 不返回错误：探测失败（超时/网络）不能影响配置本身的保存，
-// 字段保持 nil，管理员可以稍后手动点「检测工具」再试。
-//
-// 用 recover 兜住 panic：这是个游离的 goroutine，一旦 panic 会带走整个进程。
-func (s *llmConfigService) runToolProbe(id uint, cfg llmclient.Config) {
-	defer func() {
-		if r := recover(); r != nil {
-			logger.Error("工具能力探测 panic", zap.Uint("model_config_id", id), zap.Any("panic", r))
-		}
-	}()
+// 返回 nil 表示没得出结论（超时/网络/凭据问题）：此时**不写库**，
+// 字段保持 NULL，前台按「未探测」放行。把不确定当成「不支持」会误摘能用的模型。
+func detectToolsSupport(cfg llmclient.Config) *bool {
+	ctx, cancel := context.WithTimeout(context.Background(), toolProbeBudget)
+	defer cancel()
 
-	supported, err := probeSupportsTools(context.Background(), cfg)
+	ok, err := probeSupportsTools(ctx, cfg)
 	if err != nil {
-		// 只记分类，不落原始错误串（上游响应里可能回显 key 片段）
-		logger.Warn("工具能力探测未得出结论，结果留空（不影响使用）",
-			zap.Uint("model_config_id", id),
+		logger.Warn("工具能力探测未得出结论，字段留空（不影响保存）",
 			zap.String("model", cfg.Model),
 			zap.Bool("client_rejected", llmclient.IsClientRejection(err)))
-		return
+		return nil
 	}
-	if err := s.repo.UpdateFields(id, map[string]interface{}{"supports_tools": supported}); err != nil {
-		logger.Warn("写回工具能力探测结果失败", zap.Uint("model_config_id", id), zap.Error(err))
-		return
-	}
-	logger.Info("工具能力探测完成",
-		zap.Uint("model_config_id", id), zap.String("model", cfg.Model), zap.Bool("supports_tools", supported))
+	logger.Info("工具能力探测完成", zap.String("model", cfg.Model), zap.Bool("supports_tools", ok))
+	return &ok
 }

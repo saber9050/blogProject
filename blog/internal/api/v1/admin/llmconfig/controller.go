@@ -19,25 +19,6 @@ func NewController(llmConfigService llmconfigSvc.Service) *Controller {
 	return &Controller{llmConfigService: llmConfigService}
 }
 
-// ProbeTools 探测对话模型是否真的会调用工具。
-//
-// 存在的理由：有些模型收下 tools 却从不调用（Qwen2.5-7B），有些直接 400
-// （GLM-Z1 在硅基流动上），两者都只能靠「带 tools 打一次」发现——
-// 而它们在前台的共同表现是「永远说没有检索到资料」，从后台完全看不出原因。
-func (ctrl *Controller) ProbeTools(c *gin.Context) {
-	id, err := parseID(c)
-	if err != nil {
-		response.BadRequest(c, "无效的配置ID")
-		return
-	}
-	res, err := ctrl.llmConfigService.ProbeTools(id)
-	if err != nil {
-		response.BizError(c, err)
-		return
-	}
-	response.Success(c, res)
-}
-
 // List 配置列表。支持 ?type=1|2 过滤（1=对话模型 2=向量模型）
 func (ctrl *Controller) List(c *gin.Context) {
 	var t int8

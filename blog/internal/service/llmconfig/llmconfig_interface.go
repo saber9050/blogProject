@@ -39,6 +39,4 @@ type Service interface {
 	Resolve(id uint) (llmclient.Config, error)
 	// ResolveEmbedding 解析当前启用的向量模型，并返回其维度
 	ResolveEmbedding() (llmclient.Config, int, error)
-	// ProbeTools 手动探测对话模型的工具调用能力（后台「检测」按钮），并写回结果
-	ProbeTools(id uint) (*response.ToolProbeResponse, error)
 }

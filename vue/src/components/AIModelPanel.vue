@@ -54,7 +54,10 @@
                   title="探测确认不会调用工具，不会出现在文章助手的模型列表里"
                   >不支持</span
                 >
-                <span v-else class="ai-badge ai-badge--chat" title="还没探测过，点击「检测工具」确认"
+                <span
+                  v-else
+                  class="ai-badge ai-badge--chat"
+                  title="这条配置保存时没有得出工具能力结论（当时超时或网络异常），不影响使用"
                   >未检测</span
                 >
               </td>
@@ -68,15 +71,6 @@
                 <div class="ai-actions">
                   <button class="btn-sm" :disabled="busyId === row.id" @click="testRow(row)">
                     {{ busyId === row.id ? '测试中' : '测试' }}
-                  </button>
-                  <button
-                    v-if="row.type !== 2"
-                    class="btn-sm"
-                    :disabled="probingId === row.id"
-                    title="带工具发一次请求，确认模型是否会调用检索工具"
-                    @click="probeTools(row)"
-                  >
-                    {{ probingId === row.id ? '检测中' : '检测工具' }}
                   </button>
                   <button class="btn-sm" @click="openEdit(row)">编辑</button>
                   <button class="btn-sm btn-sm--danger" @click="remove(row)">删除</button>
@@ -251,9 +245,6 @@ interface ModelConfig {
 const list = ref<ModelConfig[]>([])
 const loading = ref(false)
 const busyId = ref<number | null>(null)
-// 工具能力探测最慢要 25s（模型先"思考"再回），必须单独一个 busy 标记，
-// 否则「测试连接」和「检测工具」会互相锁住按钮
-const probingId = ref<number | null>(null)
 
 const modalVisible = ref(false)
 const editingId = ref<number | null>(null)
@@ -393,29 +384,6 @@ const testRow = async (row: ModelConfig) => {
     showToast(errMsg(err, '测试请求失败'), 'error')
   } finally {
     busyId.value = null
-  }
-}
-
-// probeTools 探测模型是否真的会调用工具。
-//
-// 这件事测连接测不出来：有的模型收下 tools 从不调用，有的直接 400 —— 但
-// 不带 tools 的普通补全都是通的。它们在前台的共同表现是「永远说没有检索到资料」。
-const probeTools = async (row: ModelConfig) => {
-  probingId.value = row.id
-  try {
-    const res = await api.post(`/admin/llm-configs/${row.id}/probe-tools`)
-    const data = res.data?.data || {}
-    if (data.probed === false) {
-      // 没得出结论（超时/网络）：不写库，也不改本地状态
-      showToast(data.message || '探测没有得出结论，请稍后重试', 'error')
-      return
-    }
-    row.supports_tools = data.supported === true
-    showToast(data.message || (data.supported ? '支持工具调用' : '不支持工具调用'), data.supported ? 'success' : 'info')
-  } catch (err: any) {
-    showToast(errMsg(err, '检测失败'), 'error')
-  } finally {
-    probingId.value = null
   }
 }
 

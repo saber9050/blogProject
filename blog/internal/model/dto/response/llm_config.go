@@ -28,13 +28,3 @@ type TestConnectionResponse struct {
 	Dimension int    `json:"dimension,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
-
-// ToolProbeResponse 工具能力探测结果。
-//
-// Probed=false 表示这次探测没有得出结论（超时/网络），此时不要改配置里的字段——
-// 把「没测出来」当成「不支持」会让管理员在服务抖动时误删一个能用的模型。
-type ToolProbeResponse struct {
-	Supported bool   `json:"supported"`
-	Probed    bool   `json:"probed"`
-	Message   string `json:"message,omitempty"`
-}
