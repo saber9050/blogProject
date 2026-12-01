@@ -125,7 +125,13 @@ func TestConsumeAgentStreamToolThenAnswer(t *testing.T) {
 // （见 buildMessages）。一次检索都没发生时，它输出的任何"文章内容"都是
 // 顺着标题编的，还会仿照消息前缀说"出自《xxx》"——用户完全分辨不出来。
 //
-// 所以这里断言的不是"答案对不对"，而是"编造的内容根本出不去"。
+// 所以这里断言的是「最终落库/展示的内容被替换」，而不是「一个字都没发出去」。
+//
+// ⚠️ 判定时机在 2026-12-01 改过：原来的实现是「第一个正文 delta 到达时若
+// ToolCalls==0 就定性」，会把「模型先说一句『我先查一下』再发 tool_call」这种
+// 正常行为整轮丢掉（OpenAI 协议允许 content 与 tool_calls 同轮并存）。
+// 现在改到流结束按全程计数判定，代价是编造内容可能已经推给前端——
+// 由 done 事件带最终 content 覆盖气泡来兜底，宁可闪一下也不误杀正常答案。
 func TestConsumeAgentStreamNoRetrieval(t *testing.T) {
 	iter, gen := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
 	gen.Send(assistantEvent(
@@ -143,8 +149,32 @@ func TestConsumeAgentStreamNoRetrieval(t *testing.T) {
 	if res.content != NoRetrievalReply {
 		t.Fatalf("编造的内容必须被整段替换，实际: %q", res.content)
 	}
-	if strings.Contains(sink.deltas, "Web") {
-		t.Fatalf("编造内容泄漏到了前端: %q", sink.deltas)
+	if res.content == sink.deltas {
+		t.Fatal("落库内容应与已推送的 delta 不同（前端要靠 done 的 content 覆盖）")
+	}
+}
+
+// TestConsumeAgentStreamKeepsAnswerAfterToolCall 先说话、后检索不能被误杀。
+//
+// 这是改判定时机的直接理由：模型可能在同一轮里输出一句「我先查一下」，
+// 然后才发 tool_call。旧逻辑在那一句话之后就定性 noRetrieval，
+// 于是后面完整的检索与答案被整段丢弃。
+func TestConsumeAgentStreamKeepsAnswerAfterToolCall(t *testing.T) {
+	iter, gen := adk.NewAsyncIteratorPair[*adk.AgentEvent]()
+	gen.Send(assistantEvent(&schema.Message{Role: schema.Assistant, Content: "我先查一下这篇文章。\n"}))
+	gen.Send(assistantEvent(&schema.Message{Role: schema.Assistant, Content: "文章讲的是 Stream 消费组。"}))
+	gen.Close()
+
+	sink := &recordSink{}
+	sc := &Scope{}
+	sc.toolCalls.Store(1) // 模拟本轮确实执行过检索
+	res := consumeAgentStream(context.Background(), iter, sink, sc)
+
+	if res.noRetrieval {
+		t.Fatal("发生过检索就绝不能判成零检索")
+	}
+	if !strings.Contains(res.content, "Stream 消费组") {
+		t.Fatalf("正常答案被误杀了: %q", res.content)
 	}
 }
 

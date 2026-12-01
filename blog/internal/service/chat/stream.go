@@ -83,8 +83,9 @@ func consumeAgentStream(ctx context.Context, iter *adk.AsyncIterator[*adk.AgentE
 	sink StreamSink, sc *Scope) (res consumeResult) {
 
 	var buf strings.Builder
-	// 零检索守卫：见到第一段正文时若 ToolCalls 还是 0，就判定它在凭标题编造
-	filter := &deltaFilter{hasRetrieval: func() bool { return sc.ToolCallCount() > 0 }}
+	// 拒答守卫：只认响应开头的 [[OFF_TOPIC]] 标记。
+	// 零检索判定移到下面的收尾逻辑（流结束时按全程计数判定）。
+	filter := &deltaFilter{}
 	defer func() {
 		// 必须把缓冲区吐干净：短回答（不足 40 字）全在缓冲里，
 		// 不 flush 的话前端一个字都收不到——而「回答很短」是最常见的情况之一。
@@ -94,7 +95,20 @@ func consumeAgentStream(ctx context.Context, iter *adk.AsyncIterator[*adk.AgentE
 		}
 		res.content = buf.String()
 		res.refused = filter.Refused()
-		res.noRetrieval = filter.NoRetrieval()
+
+		// 零检索判定放在**流结束**，按「全程一次检索都没有」来判。
+		//
+		// 之前是在第一个正文 delta 时判「此刻 ToolCalls==0」，会把一种正常行为误杀：
+		// 模型在同一轮里先输出「我先查一下这篇文章」再发 tool_call（OpenAI 协议允许
+		// content 与 tool_calls 并存），于是它后续完整的检索与答案被整段丢弃，
+		// 用户只看到「没有检索到资料」。
+		//
+		// 代价：零检索时模型凭标题编的内容已经推给前端了，所以 done 事件会带上
+		// 最终 content，由前端用它覆盖气泡——宁可闪一下，也不能把正常答案吃掉。
+		if !res.refused && sc.ToolCallCount() == 0 && strings.TrimSpace(res.content) != "" {
+			res.noRetrieval = true
+			res.content = NoRetrievalReply
+		}
 		// ctx 被取消 ⇒ 用户点了停止 / 关页面。
 		// ⚠️ 这种情况 agent 循环通常以 event.Err = context.Canceled 结束，
 		// 旧实现只在 res.err == nil 时才标 interrupted，于是用户主动停止会被记成

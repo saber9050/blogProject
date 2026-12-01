@@ -144,7 +144,7 @@ func (s *sseSink) done(res *response.SendChatMessageResponse) error {
 	if steps == nil {
 		steps = []entity.ChatStep{}
 	}
-	return s.write("done", gin.H{
+	payload := gin.H{
 		"assistant_message_id": res.AssistantMessageID,
 		"prompt_tokens":        res.PromptTokens,
 		"completion_tokens":    res.CompletionTokens,
@@ -156,5 +156,12 @@ func (s *sseSink) done(res *response.SendChatMessageResponse) error {
 		"searched_articles":    searched,
 		"degraded":             res.Degraded,
 		"steps":                steps,
-	})
+	}
+	// 拒答 / 零检索时，正文已经被后端换掉了，但流式期间模型已经吐出去的内容
+	// 还在前端气泡里。done 带上最终 content，由前端覆盖——否则用户会看到
+	// 「这次没有检索到资料」后面跟着一大段模型自己编的正文。
+	if res.Refused || res.NoRetrieval {
+		payload["content"] = res.Content
+	}
+	return s.write("done", payload)
 }

@@ -106,65 +106,9 @@ func TestDeltaFilterEmpty(t *testing.T) {
 	}
 }
 
-// TestDeltaFilterNoRetrievalDropsRemainingDeltas 判定「没检索」之后，后续输出必须整段丢弃。
-//
-// 真实踩过的坑：模型先吐一段带换行的话（立刻触发定性），然后继续输出上千字。
-// 修复前只有缓冲区那一小段被替换，后面的正文照样推给用户——
-// 于是屏幕上出现「这次没有检索到资料…」紧跟一大篇「文章总结」，
-// 内容其实是模型凭上一轮快照扩写的，比直接编造更容易被信。
-func TestDeltaFilterNoRetrievalDropsRemainingDeltas(t *testing.T) {
-	noRetrieval := func() bool { return false }
-	f := &deltaFilter{hasRetrieval: noRetrieval}
-
-	var out strings.Builder
-	// 第一段带换行 → 立即定性
-	for _, s := range f.feed("这篇文章主要讲了三件事：\n") {
-		out.WriteString(s)
-	}
-	if !f.noRetrieval {
-		t.Fatal("零检索应被判定")
-	}
-	if out.String() != NoRetrievalReply {
-		t.Fatalf("应只输出固定文案，实际 %q", out.String())
-	}
-
-	// 后续增量一律不许透出去
-	for _, s := range f.feed("## 1. 缓存的作用定位\n\n文章开篇点明：聊天室服务端除了收发消息……") {
-		out.WriteString(s)
-	}
-	for _, s := range f.flush() {
-		out.WriteString(s)
-	}
-
-	if out.String() != NoRetrievalReply {
-		t.Fatalf("后续内容泄漏了: %q", out.String())
-	}
-	if strings.Contains(out.String(), "缓存的作用定位") {
-		t.Fatal("模型正文漏到了前端")
-	}
-}
-
-// TestDeltaFilterNoRetrievalShortAnswerUsesFlush 短回答（<40 字）仍要靠 flush 定性。
-func TestDeltaFilterNoRetrievalShortAnswerUsesFlush(t *testing.T) {
-	f := &deltaFilter{hasRetrieval: func() bool { return false }}
-	var out strings.Builder
-	for _, s := range f.feed("这是一段很短的自我介绍") {
-		out.WriteString(s)
-	}
-	for _, s := range f.flush() {
-		out.WriteString(s)
-	}
-	if !f.noRetrieval {
-		t.Fatal("零检索应被判定")
-	}
-	if out.String() != NoRetrievalReply {
-		t.Fatalf("实际 %q", out.String())
-	}
-}
-
 // TestDeltaFilterOffTopicDropsRemainingDeltas 跑题标记之后的内容同样不许透出。
 func TestDeltaFilterOffTopicDropsRemainingDeltas(t *testing.T) {
-	f := &deltaFilter{hasRetrieval: func() bool { return true }}
+	f := &deltaFilter{}
 	var out strings.Builder
 	// 带换行才会立刻定性；不带换行要等凑满 40 字，测不到「判定后泄漏」这条路径
 	for _, s := range f.feed("[[OFF_TOPIC]]\n") {
