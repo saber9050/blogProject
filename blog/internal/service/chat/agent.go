@@ -203,9 +203,10 @@ func (b *agentBuilder) fallbackModel(ctx context.Context, excludeID uint) (model
 	if err != nil {
 		return nil, err
 	}
-	// 先挑「探测确认支持工具」的；没有再退回「未探测」的。
-	// 明确 false 的一律跳过：换过去也只是把「模型挂了」变成「文章里没内容」。
-	var picked *response.LLMConfigResponse
+
+	// 两档候选：确认支持工具的排前面，未探测过的作兜底；
+	// 明确 false 的一律跳过——换过去也只是把「模型挂了」变成「文章里没内容」。
+	var confirmed, untested []*response.LLMConfigResponse
 	for _, item := range list {
 		if item.ID == excludeID || item.Status != 1 {
 			continue
@@ -213,34 +214,37 @@ func (b *agentBuilder) fallbackModel(ctx context.Context, excludeID uint) (model
 		if item.SupportsTools != nil && !*item.SupportsTools {
 			continue
 		}
-		if picked == nil {
-			picked = item
-		}
 		if item.SupportsTools != nil && *item.SupportsTools {
-			picked = item // 确认支持的优先，直接定下来
-			break
+			confirmed = append(confirmed, item)
+			continue
 		}
+		untested = append(untested, item)
 	}
-	if picked == nil {
+	candidates := append(confirmed, untested...)
+	if len(candidates) == 0 {
 		return nil, fmt.Errorf("没有可用的备用对话模型（其余模型均不支持工具调用）")
 	}
 
-	for _, item := range []*response.LLMConfigResponse{picked} {
+	// ⚠️ 必须逐个试，不能只挑第一个：候选可能密钥坏了、模型被下线，
+	// Resolve 或建客户端失败很常见。只试第一个的话，一次失败就放弃整个 failover，
+	// 原本「换模型再答一次」的机会直接没了。
+	for _, item := range candidates {
 		cfg, err := b.llmCfg.Resolve(item.ID)
 		if err != nil {
 			// 单条解析失败（密钥坏了之类）不该让整个转移过程失败，继续看下一个
+			logger.Warn("备用模型解析失败，尝试下一个",
+				zap.Uint("model_config_id", item.ID), zap.Error(err))
 			continue
 		}
 		m, err := newChatModel(ctx, cfg)
 		if err != nil {
+			logger.Warn("备用模型客户端创建失败，尝试下一个",
+				zap.Uint("model_config_id", item.ID), zap.Error(err))
 			continue
 		}
 		// 工具不需要在这里绑：ADK 每轮都会用 model.WithTools(state.ToolInfos)
 		// 注入调用级工具（adk/wrappers.go），failover wrapper 又把它原样透传给
 		// 目标模型。也就是说备用模型天然带着工具。
-		//
-		// 真正该防的是「备用模型自己不会调工具」——所以候选要按 supports_tools 过滤，
-		// 优先挑确认支持的，实在没有再退回未探测过的（nil）。
 		return m, nil
 	}
 	return nil, fmt.Errorf("没有可用的备用对话模型")

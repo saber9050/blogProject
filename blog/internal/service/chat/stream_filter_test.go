@@ -218,3 +218,34 @@ func TestStripToolCallResidue(t *testing.T) {
 		}
 	})
 }
+
+// TestStripToolCallResidue_TagSplitAcrossChunks 标签被分片切在中间时不能当正文放行。
+//
+// 网关的流式分片边界是任意的，`</tool_call>` 可能被切成 "</tool_c" + "all>"。
+// 旧实现只判断「是否已经以完整标签开头」，第一片会被当成普通文本推出去，
+// 第二片补上后残片就完整漏给了用户。
+func TestStripToolCallResidue_TagSplitAcrossChunks(t *testing.T) {
+	cases := [][]string{
+		{"}", "\n</tool_c", "all>正文"},
+		{"\n</tool_ca", "ll>正文"},
+		{"<tool_ca", "ll>{\"q\":1}</tool_call>正文"},
+	}
+	for _, chunks := range cases {
+		f := &deltaFilter{}
+		var out strings.Builder
+		for _, c := range chunks {
+			for _, s := range f.feed(c) {
+				out.WriteString(s)
+			}
+		}
+		for _, s := range f.flush() {
+			out.WriteString(s)
+		}
+		if strings.Contains(out.String(), "tool_c") {
+			t.Fatalf("分片 %v 后残片泄漏: %q", chunks, out.String())
+		}
+		if out.String() != "正文" {
+			t.Fatalf("分片 %v 后正文不对: %q", chunks, out.String())
+		}
+	}
+}

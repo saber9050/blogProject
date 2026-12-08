@@ -550,6 +550,7 @@ func (s *chatService) fullTextFallback(ctx context.Context, sc *Scope, remaining
 	ids := sc.ArticleIDs()
 	var b strings.Builder
 	n := 0
+	used := 0
 
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
@@ -576,23 +577,41 @@ func (s *chatService) fullTextFallback(ctx context.Context, sc *Scope, remaining
 			title = sc.CurrentArticleTitle
 		}
 		body := truncateRunes(text, limit)
-		size := len([]rune(body))
-		if n > 0 && len([]rune(b.String()))+size > remaining {
-			break
+		header := fmt.Sprintf("[%d] 《%s》· 全文（未切分）\n", n+1, title)
+		overhead := len([]rune(header)) + 2
+		size := len([]rune(body)) + overhead
+
+		// ⚠️ 首篇也必须受预算约束。旧实现写的是 `n > 0 && ...`，意思是
+		// 「第一篇无论多长都塞」，结果 remaining 只剩几十字时仍能塞进 5000 字，
+		// 整个请求的资料量直接翻倍（和召回装配那次是同一个坑）。
+		if used+size > remaining {
+			avail := remaining - used - overhead
+			if avail < fullTextMinSegmentChars {
+				break
+			}
+			body = truncateRunes(body, avail)
+			if body == "" {
+				break
+			}
+			size = len([]rune(body)) + overhead
 		}
+
 		n++
+		used += size
 		if sc.FullTextInjected == nil {
 			sc.FullTextInjected = make(map[uint]struct{}, len(ids))
 		}
 		sc.FullTextInjected[id] = struct{}{}
-		b.WriteString(fmt.Sprintf("[%d] 《%s》· 全文（未切分）\n%s\n\n", n, title, body))
+		b.WriteString(header)
+		b.WriteString(body)
+		b.WriteString("\n\n")
 	}
 
 	sc.Degraded = true
 	if n == 0 {
 		return "没有检索到相关内容，也没有可用的文章正文。请如实告知用户无法回答这个问题。", nil
 	}
-	sc.UsedChars += len([]rune(b.String()))
+	sc.UsedChars += used
 	return strings.TrimSpace(b.String()), nil
 }
 

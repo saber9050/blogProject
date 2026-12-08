@@ -103,6 +103,12 @@ func (f *deltaFilter) decide() []string {
 	return []string{clean}
 }
 
+// 工具调用的标签字面量。抽成常量是因为下面既要拼前缀判断，又要找结束位置。
+const (
+	toolCallOpenTag  = "<tool_call>"
+	toolCallCloseTag = "</tool_call>"
+)
+
 // stripLeadingToolResidue 剔掉模型把「工具调用收尾残片」当正文输出的部分。
 //
 // 真实样本（Qwen2.5-7B + 硅基流动，session 12 msg 88）：
@@ -115,41 +121,67 @@ func (f *deltaFilter) decide() []string {
 //
 // 只处理开头的原因：正文中间出现 <tool_call> 很可能是文章内容本身
 // （比如文章正在讲工具调用协议），在那里动手会吞掉正常回答。
-// 返回 pending=true 表示「目前这段全是残片，还没见到正文」，调用方继续缓冲。
+// 返回 pending=true 表示「目前这段全是残片、或标签还没收全」，调用方继续缓冲。
 func stripLeadingToolResidue(raw string) (string, bool) {
 	trimmed := strings.TrimLeft(raw, " \t\r\n")
 	if trimmed == "" {
 		return "", true
 	}
-	// 只有这几种开头才怀疑是残片；正常正文（包括以 } 开头的代码块）走原路
-	suspicious := strings.HasPrefix(trimmed, "</tool_call>") ||
-		strings.HasPrefix(trimmed, "<tool_call")
-	if !suspicious && strings.HasPrefix(trimmed, "}") {
-		// 单个 } 本身太常见（代码块结尾），只有它后面紧跟 </tool_call> 才算残片
+
+	// 以 } 开头：只有紧跟结束标签才算残片。代码块结尾的 } 太常见，
+	// 不能光看首字符就判。
+	if strings.HasPrefix(trimmed, "}") {
 		after := strings.TrimLeft(trimmed[1:], " \t\r\n")
 		if after == "" {
-			// 分片正好切在 } 后面：等下一片再判断，最多等 10 个字符
+			// 分片正好切在 } 后面：等下一片，最多等 10 个字符
 			if len([]rune(trimmed)) < 10 {
 				return "", true
 			}
 			return raw, false
 		}
-		suspicious = strings.HasPrefix(after, "</tool_call>")
-	}
-	if !suspicious {
-		return raw, false
+		if isPartialToolTag(after) {
+			return "", true
+		}
+		if !strings.HasPrefix(after, toolCallCloseTag) {
+			return raw, false
+		}
+		return cutAtToolTagEnd(after)
 	}
 
-	idx := strings.Index(trimmed, "</tool_call>")
+	// 直接以标签开头。注意先判「残缺标签」：分片可能把 </tool_call> 切成
+	// "</tool_c" 和 "all>"，这时候不能当正文放行，否则下一片补上就晚了。
+	if isPartialToolTag(trimmed) {
+		return "", true
+	}
+	if strings.HasPrefix(trimmed, toolCallOpenTag) || strings.HasPrefix(trimmed, toolCallCloseTag) {
+		return cutAtToolTagEnd(trimmed)
+	}
+	return raw, false
+}
+
+// isPartialToolTag 判断 s 是不是某个标签的**真前缀**（分片把标签切开）。
+//
+// 这类情况必须继续缓冲：一旦把 "</tool_c" 当正文推出去，下一片 "all>"
+// 到达时前缀已经变成普通文本，残片就完整地漏给用户了。
+func isPartialToolTag(s string) bool {
+	if s == "" {
+		return false
+	}
+	return strings.HasPrefix(toolCallOpenTag, s) || strings.HasPrefix(toolCallCloseTag, s)
+}
+
+// cutAtToolTagEnd 切掉到结束标签为止的内容，返回剩余正文。
+func cutAtToolTagEnd(s string) (string, bool) {
+	idx := strings.Index(s, toolCallCloseTag)
 	if idx < 0 {
-		// 没有结束标签：可能是被分片截断，继续等；但长度超过 300 还没见到，
+		// 还没等到结束标签：可能还在分片路上；但超过 300 字还没见到，
 		// 说明判断错了（用户真的在写这种东西），按正常内容放行，别一直吞
-		if len([]rune(trimmed)) > 300 {
-			return raw, false
+		if len([]rune(s)) > 300 {
+			return s, false
 		}
 		return "", true
 	}
-	rest := trimmed[idx+len("</tool_call>"):]
+	rest := s[idx+len(toolCallCloseTag):]
 	// 收尾处的空白与孤立花括号一起去掉
 	for {
 		rest = strings.TrimLeft(rest, " \t\r\n")

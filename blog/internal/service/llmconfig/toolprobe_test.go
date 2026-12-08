@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"blog/pkg/llmclient"
@@ -61,9 +62,14 @@ func TestProbeSupportsTools_Supported(t *testing.T) {
 	}
 }
 
-// 收下 tools 但从不调用（Qwen 这类）：返回文本 → 不支持
+// 收下 tools 但从不调用（Qwen 这类）：返回文本 → 不支持，但**必须试满两次**。
+//
+// 小模型时灵时不灵：第一次不调、第二次调是常见情况。若第一次就定案
+// 「不支持」，会把一个能用的模型从前台摘掉，而且没有重新检测的入口。
 func TestProbeSupportsTools_AcceptsButNeverCalls(t *testing.T) {
+	var calls int32
 	srv := fakeOpenAI(t, func(w http.ResponseWriter, _ bool) {
+		atomic.AddInt32(&calls, 1)
 		replyText(w)
 	})
 	ok, err := probeSupportsTools(t.Context(), cfgOf(srv))
@@ -72,6 +78,29 @@ func TestProbeSupportsTools_AcceptsButNeverCalls(t *testing.T) {
 	}
 	if ok {
 		t.Fatal("从不调用工具，应判定为不支持")
+	}
+	if got := atomic.LoadInt32(&calls); got != probeAttempts {
+		t.Fatalf("「没调工具」应重试到 %d 次，实际请求 %d 次", probeAttempts, got)
+	}
+}
+
+// 第一次不调、第二次调 → 判定支持（这条是重试的全部意义）
+func TestProbeSupportsTools_SecondAttemptSucceeds(t *testing.T) {
+	var calls int32
+	srv := fakeOpenAI(t, func(w http.ResponseWriter, hasTools bool) {
+		n := atomic.AddInt32(&calls, 1)
+		if n == 1 || !hasTools {
+			replyText(w)
+			return
+		}
+		replyToolCall(w)
+	})
+	ok, err := probeSupportsTools(t.Context(), cfgOf(srv))
+	if err != nil {
+		t.Fatalf("不该有错误: %v", err)
+	}
+	if !ok {
+		t.Fatal("第二次调用了工具，应判定为支持")
 	}
 }
 
