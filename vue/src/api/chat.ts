@@ -337,6 +337,12 @@ export async function sendChatMessageStream(
   const decoder = new TextDecoder()
   const parser = createSSEParser()
 
+  // 是否收到过终止帧（done / error）。
+  //
+  // 网络中断、网关超时截断时，流会正常 EOF 但没有 done——旧实现直接 resolve，
+  // 调用方的 onDone 不触发，气泡就永远停在「正在生成」、过程面板一直转圈。
+  let terminated = false
+
   const dispatch = (frame: { event: string; data: string }) => {
     let payload: any
     try {
@@ -358,9 +364,11 @@ export async function sendChatMessageStream(
         handlers.onDelta?.(payload.content || '')
         break
       case 'done':
+        terminated = true
         handlers.onDone?.(payload)
         break
       case 'error':
+        terminated = true
         handlers.onError?.(payload.code || 500, payload.message || '服务异常', !!payload.partial)
         break
     }
@@ -376,6 +384,11 @@ export async function sendChatMessageStream(
     }
     for (const frame of parser.flush()) {
       dispatch(frame)
+    }
+    // 流结束了却没有 done / error：多半是连接被中途截断。
+    // 明确报一次错，让上层把气泡收尾（否则会永远停在生成中）。
+    if (!terminated) {
+      handlers.onError?.(500, '连接中断，回答可能不完整', true)
     }
   } finally {
     reader.releaseLock()

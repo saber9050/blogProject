@@ -34,7 +34,7 @@
       @beforeinput="onBeforeInput"
       @paste="onPaste"
       @drop.prevent="onDrop"
-      @dragover.prevent"
+      @dragover.prevent
       @compositionstart="composing = true"
       @compositionend="onCompositionEnd"
       @mousedown="onClickInside"
