@@ -22,6 +22,7 @@
               <th>模型 id</th>
               <th>Base URL</th>
               <th>维度</th>
+              <th>检索工具</th>
               <th>密钥</th>
               <th>状态</th>
               <th>操作</th>
@@ -38,6 +39,28 @@
               <td>{{ row.model }}</td>
               <td class="ai-table__url" :title="row.base_url">{{ row.base_url }}</td>
               <td class="ai-table__mono">{{ row.type === 2 ? row.dimension : '—' }}</td>
+              <td>
+                <!-- 向量模型不参与助手，没有工具调用的概念 -->
+                <span v-if="row.type === 2" class="ai-table__mono">—</span>
+                <span
+                  v-else-if="row.supports_tools === true"
+                  class="ai-badge ai-badge--on"
+                  title="探测确认会调用检索工具"
+                  >支持</span
+                >
+                <span
+                  v-else-if="row.supports_tools === false"
+                  class="ai-badge ai-badge--off"
+                  title="探测确认不会调用工具，不会出现在文章助手的模型列表里"
+                  >不支持</span
+                >
+                <span
+                  v-else
+                  class="ai-badge ai-badge--chat"
+                  title="这条配置保存时没有得出工具能力结论（当时超时或网络异常），不影响使用"
+                  >未检测</span
+                >
+              </td>
               <td class="ai-table__mono">{{ row.api_key_masked || '—' }}</td>
               <td>
                 <span class="ai-badge" :class="row.status === 1 ? 'ai-badge--on' : 'ai-badge--off'">
@@ -215,6 +238,8 @@ interface ModelConfig {
   max_tokens: number
   temperature: number
   status: number
+  /** null/undefined = 还没探测过 */
+  supports_tools?: boolean | null
 }
 
 const list = ref<ModelConfig[]>([])

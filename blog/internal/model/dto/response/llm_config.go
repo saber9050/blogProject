@@ -12,8 +12,10 @@ type LLMConfigResponse struct {
 	MaxTokens    int     `json:"max_tokens"`
 	Temperature  float64 `json:"temperature"`
 	Status       int8    `json:"status"`
-	CreatedAt    string  `json:"created_at"`
-	UpdatedAt    string  `json:"updated_at"`
+	// SupportsTools 是否支持工具调用；null 表示还没探测过
+	SupportsTools *bool  `json:"supports_tools"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
 }
 
 // TestConnectionResponse 测试连接结果

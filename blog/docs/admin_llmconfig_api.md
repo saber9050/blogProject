@@ -54,6 +54,7 @@
 | `max_tokens` | int | 最大输出 token |
 | `temperature` | float | 温度 |
 | `status` | int8 | `1` 启用 / `0` 禁用 |
+| `supports_tools` | bool \| null | 是否支持工具调用（function calling）。`null` = 还没探测过 |
 | `created_at` / `updated_at` | string | 时间戳 |
 
 > 配置名称不单独维护，创建时自动取 `model`。
@@ -173,6 +174,18 @@ POST /llm-configs/test
 | `error` | 失败原因 |
 
 ### 4. 新建配置
+
+> **对话模型会在保存时顺带检测「支不支持工具调用」**（进库前同步做，最长约 40 秒）。
+>
+> 为什么必须在这一步测：普通「测试连接」不带 tools，而实测有两类模型连接完全正常、
+> 却永远帮不上忙——`THUDM/GLM-Z1-9B-0414`（硅基流动）带 tools 直接
+> `400 "messages" in request are illegal`，`Qwen2.5-7B` 收下 tools 却反问用户要关键词。
+> 它们在前台的共同表现是「永远说没有检索到资料」，从后台完全看不出原因。
+>
+> 结论写进 `supports_tools`：`true` 正常，`false` 不会出现在文章助手的模型列表里，
+> `null` 表示保存时没得出结论（超时/网络），按「未探测」放行。
+> **列表里的「测试」按钮只测连接，不测工具能力**，也不会改这个字段。
+
 
 **请求**
 

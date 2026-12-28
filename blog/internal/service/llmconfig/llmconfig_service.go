@@ -139,6 +139,9 @@ func (s *llmConfigService) Create(req *request.CreateLLMConfigRequest) (*respons
 	}
 
 	dimension := 0
+	// supportsTools 只在「新建对话模型」时有值：探测结论不确定时保持 nil，
+	// 表示「没测出来」，前台按未探测放行。
+	var supportsTools *bool
 	if modelType == entity.ModelTypeEmbedding {
 		var err error
 		if dimension, err = s.prepareEmbedding(req, cfg); err != nil {
@@ -149,6 +152,13 @@ func (s *llmConfigService) Create(req *request.CreateLLMConfigRequest) (*respons
 		if _, _, err := s.testConn(cfg); err != nil {
 			return nil, errors.New(errors.CodeBadRequest, "配置不可用，测试连接失败："+friendlyErr(err))
 		}
+		// 同一次「保存前测试」顺手确认它会不会调工具。
+		//
+		// 为什么必须在这里测：普通测试连接不带 tools，而实测有两类模型
+		// 连接完全正常、却永远帮不上忙——GLM-Z1 带 tools 直接 400，
+		// Qwen2.5-7B 收下 tools 却反问用户要关键词。它们在前台的共同表现是
+		// 「永远说没有检索到资料」，管理员从后台看不出任何原因。
+		supportsTools = detectToolsSupport(cfg)
 	}
 
 	status := int8(1)
@@ -157,16 +167,17 @@ func (s *llmConfigService) Create(req *request.CreateLLMConfigRequest) (*respons
 	}
 
 	m := &entity.AIModelConfig{
-		Name:        cfg.Model, // 配置名称不再单独配置，自动取模型 id
-		BaseURL:     cfg.BaseURL,
-		APIKey:      cfg.APIKey,
-		Model:       cfg.Model,
-		Type:        modelType,
-		Dimension:   dimension,
-		TimeoutSec:  cfg.TimeoutSec,
-		MaxTokens:   cfg.MaxTokens,
-		Temperature: cfg.Temperature,
-		Status:      status,
+		Name:          cfg.Model, // 配置名称不再单独配置，自动取模型 id
+		BaseURL:       cfg.BaseURL,
+		APIKey:        cfg.APIKey,
+		Model:         cfg.Model,
+		Type:          modelType,
+		Dimension:     dimension,
+		TimeoutSec:    cfg.TimeoutSec,
+		MaxTokens:     cfg.MaxTokens,
+		Temperature:   cfg.Temperature,
+		Status:        status,
+		SupportsTools: supportsTools,
 	}
 
 	if err := s.repo.Create(m); err != nil {
@@ -385,18 +396,19 @@ func (s *llmConfigService) toClientConfig(m *entity.AIModelConfig) llmclient.Con
 // toResponse 实体转响应（密钥脱敏）
 func toResponse(m *entity.AIModelConfig) *response.LLMConfigResponse {
 	return &response.LLMConfigResponse{
-		ID:           m.ID,
-		BaseURL:      m.BaseURL,
-		APIKeyMasked: maskKey(m.APIKey),
-		Model:        m.Model,
-		Type:         m.Type,
-		Dimension:    m.Dimension,
-		TimeoutSec:   m.TimeoutSec,
-		MaxTokens:    m.MaxTokens,
-		Temperature:  m.Temperature,
-		Status:       m.Status,
-		CreatedAt:    m.CreatedAt.Format(time.RFC3339),
-		UpdatedAt:    m.UpdatedAt.Format(time.RFC3339),
+		ID:            m.ID,
+		BaseURL:       m.BaseURL,
+		APIKeyMasked:  maskKey(m.APIKey),
+		Model:         m.Model,
+		Type:          m.Type,
+		Dimension:     m.Dimension,
+		TimeoutSec:    m.TimeoutSec,
+		MaxTokens:     m.MaxTokens,
+		Temperature:   m.Temperature,
+		Status:        m.Status,
+		SupportsTools: m.SupportsTools,
+		CreatedAt:     m.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:     m.UpdatedAt.Format(time.RFC3339),
 	}
 }
 
